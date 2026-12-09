@@ -99,6 +99,24 @@ function Resolve-LanIPv4s {
   return $found.ToArray()
 }
 
+# Addresses the Tailscale client hands out (100.64.0.0/10). They are reachable
+# from any device on the same tailnet, including over 4G/5G, so they belong in
+# the same trust list as the LAN ones. The interface only exists after login.
+function Resolve-TailscaleIPv4s {
+  $found = New-Object System.Collections.Generic.List[string]
+  try {
+    Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop | Where-Object {
+      $_.IPAddress -match '^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.'
+    } | ForEach-Object {
+      $alias = ''
+      try { $alias = (Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction Stop).InterfaceDescription } catch { }
+      $alias = "$alias $($_.InterfaceAlias)"
+      if ($alias -match 'Tailscale' -and -not $found.Contains($_.IPAddress)) { $found.Add($_.IPAddress) }
+    }
+  } catch { }
+  return $found.ToArray()
+}
+
 function Get-AnnouncedUrl {
   if (-not (Test-Path -LiteralPath $outLog)) { return '' }
   $hit = Select-String -LiteralPath $outLog -Pattern 'dsh web:\s+(https?://\S+)' -AllMatches -ErrorAction SilentlyContinue |
@@ -175,6 +193,12 @@ if (-not $NoLan) {
     $lanAddrs = @($LanAddress.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
   } else {
     $lanAddrs = @(Resolve-LanIPv4s)
+    $tsAddrs = @(Resolve-TailscaleIPv4s)
+    foreach ($ts in $tsAddrs) {
+      if (-not ($lanAddrs -contains $ts)) { $lanAddrs += $ts }
+    }
+    if ($tsAddrs.Count -gt 0) { Write-Log ("tailscale: addresses {0}" -f ($tsAddrs -join ', ')) }
+    else { Write-Log 'tailscale: not logged in (no 100.64/10 address)' }
   }
   if ($lanAddrs.Count -eq 0) { Write-Log 'lan: no LAN IPv4 detected; staying loopback-only' }
   else { Write-Log ("lan: addresses {0}" -f ($lanAddrs -join ', ')) }
