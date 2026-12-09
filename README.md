@@ -143,6 +143,33 @@ Get-Content .\lan-url.txt                  # 取当前链接
 
 `start-dsh-web.log` 是启动器的完整流水，`dsh-web.err.log` 是 DSH 自己的 stderr，两者通常足以定位问题。
 
+## 跨互联网访问（Tailscale）
+
+上面的方案只在**同一网段**有效。要在 4G/5G、异地 Wi-Fi 下打开家里的 DSH，用 [Tailscale](https://tailscale.com/) 把设备拉进同一个虚拟局域网（tailnet）：
+
+1. 电脑安装并登录（需要管理员权限装服务）：
+   ```powershell
+   winget install --id Tailscale.Tailscale -e
+   & "C:\Program Files\Tailscale\tailscale.exe" up    # 会打印一个登录链接，浏览器里授权本机
+   ```
+2. 手机安装 Tailscale（App Store / Google Play），登录**同一个账号**。
+3. 查电脑的 tailnet 地址：
+   ```powershell
+   & "C:\Program Files\Tailscale\tailscale.exe" ip -4   # 形如 100.101.102.103
+   ```
+4. 什么都不用改，直接重启一次：`.\lan-restart.cmd`。
+   启动器会自动把 `100.64.0.0/10` 的 Tailscale 地址同时加进 `--trusted-host` 和转发列表，
+   `start-dsh-web.log` 里能看到 `tailscale: addresses 100.x.y.z`，`lan-url.txt` 里会多一条
+   `http://100.x.y.z:3080/?token=…`。
+5. 手机开着 Tailscale，打开那条链接即可 —— 和局域网用法一模一样（cookie 30 天有效，下次直接开）。
+
+要点：
+
+- DSH 仍然只监听 `127.0.0.1`，Tailscale 地址由同一个转发器负责，本机 `127.0.0.1:3080` 不受影响。
+- 转发只搬字节、不改 `Host` / `Origin`，所以 `/api` 的同 authority 校验对 `100.x` 和对 `192.168.x` 一样成立。
+- 只在 tailnet 内可见：没登录你账号的设备连不上；免费版个人使用足够，打洞失败时才走 DERP 中继（端到端仍然加密）。
+- 用 IP 访问最省事。MagicDNS 名字（`host.tailXXXX.ts.net`）需要额外的信任条目，且转发器只监听 IP，默认不处理。
+
 ## 安全边界
 
 - 本方案只把 GUI 暴露给**同一局域网**。要跨网络（4G / 别人的 Wi-Fi）访问，请用 **Tailscale**（组虚拟局域网，自己的设备之间直连）
