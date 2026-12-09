@@ -1,0 +1,378 @@
+# start-dsh-web.ps1
+# Hidden, idempotent launcher for the DeepSeek Harness (DSH) web GUI that keeps
+# http://127.0.0.1:3080 working AND makes it reachable from phones/tablets on the
+# same network.
+#
+# The trick is to separate "listen" from "reachable":
+#   * DSH keeps binding 127.0.0.1 (no --host), so the local URL is untouched;
+#   * every LAN IPv4 is declared with --trusted-host so the /api Host fence
+#     accepts it (and the per-authority cookie is minted for it);
+#   * lan-forward.mjs relays each LAN address:3080 -> 127.0.0.1:3080 at the TCP
+#     byte level, so Host/Origin arrive exactly as the browser sent them.
+# A normal HTTP reverse proxy cannot do this: rewriting Host makes Origin a
+# different authority than Host, and DSH answers 403.
+#
+# Usage
+#   powershell -NoProfile -ExecutionPolicy Bypass -File start-dsh-web.ps1
+#   ... -DryRun                 print the plan, start nothing
+#   ... -Restart                stop listener + relay, relaunch (re-detects IPs)
+#   ... -NoLan                  loopback only (original behaviour)
+#   ... -LanAddress 10.0.0.5,192.168.1.7   pin addresses instead of detecting
+#   ... -Port 4000              use another port
+#
+# Logs, pid file and access URLs are written next to this script.
+
+[CmdletBinding()]
+param(
+  [int]$Port = 3080,
+  [string]$WorkDir = '',
+  [string]$LanAddress = '',
+  [switch]$NoLan,
+  [switch]$Restart,
+  [switch]$DryRun
+)
+
+$ErrorActionPreference = 'Stop'
+
+$here         = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+$logFile      = Join-Path $here 'start-dsh-web.log'
+$outLog       = Join-Path $here 'dsh-web.out.log'
+$errLog       = Join-Path $here 'dsh-web.err.log'
+$relayScript  = Join-Path $here 'lan-forward.mjs'
+$relayPidFile = Join-Path $here 'lan-forward.pid'
+$relayLog     = Join-Path $here 'lan-forward.log'
+$relayOutLog  = Join-Path $here 'lan-forward.out.log'
+$urlFile      = Join-Path $here 'lan-url.txt'
+
+function Write-Log([string]$Message) {
+  try {
+    Add-Content -LiteralPath $logFile -Encoding UTF8 -Value ('{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message)
+  } catch { }
+}
+
+function Test-TcpHost([string]$HostName, [int]$PortNumber, [int]$TimeoutMs = 500) {
+  try {
+    $client = [System.Net.Sockets.TcpClient]::new()
+    $pending = $client.BeginConnect($HostName, $PortNumber, $null, $null)
+    if (-not $pending.AsyncWaitHandle.WaitOne($TimeoutMs)) { $client.Close(); return $false }
+    $client.EndConnect($pending)
+    $client.Close()
+    return $true
+  } catch {
+    return $false
+  }
+}
+
+function Test-DshUp([int]$PortNumber) { return (Test-TcpHost '127.0.0.1' $PortNumber 500) }
+
+# LAN addresses a phone could use: IPv4 on an up, non-virtual adapter that owns
+# a default route. A laptop with Wi-Fi and Ethernet up serves both at once.
+function Resolve-LanIPv4s {
+  $found = New-Object System.Collections.Generic.List[string]
+  try {
+    Get-NetIPConfiguration -ErrorAction Stop | Where-Object {
+      $_.NetAdapter.Status -eq 'Up' -and
+      $_.IPv4DefaultGateway -and
+      $_.IPv4Address -and
+      $_.InterfaceAlias -notmatch 'Loopback|Tailscale|vEthernet|Hyper-V|VMware|VirtualBox'
+    } | ForEach-Object {
+      $ip = $_.IPv4Address[0].IPAddress
+      if ($ip -and -not $ip.StartsWith('169.254.') -and -not $found.Contains($ip)) { $found.Add($ip) }
+    }
+  } catch { }
+
+  if ($found.Count -eq 0) {
+    try {
+      [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
+        Where-Object {
+          $_.OperationalStatus -eq 'Up' -and
+          $_.NetworkInterfaceType -in @('Wireless80211', 'Ethernet', 'GigabitEthernet', 'FastEthernetT')
+        } | ForEach-Object { $_.GetIPProperties().UnicastAddresses } |
+        Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' -and -not $_.Address.IsLoopback } |
+        ForEach-Object {
+          $ip = $_.Address.ToString()
+          if (-not $ip.StartsWith('169.254.') -and -not $found.Contains($ip)) { $found.Add($ip) }
+        }
+    } catch { }
+  }
+
+  return $found.ToArray()
+}
+
+function Get-AnnouncedUrl {
+  if (-not (Test-Path -LiteralPath $outLog)) { return '' }
+  $hit = Select-String -LiteralPath $outLog -Pattern 'dsh web:\s+(https?://\S+)' -AllMatches -ErrorAction SilentlyContinue |
+    Select-Object -Last 1
+  if ($hit -and $hit.Matches.Count -gt 0) { return $hit.Matches[0].Groups[1].Value }
+  return ''
+}
+
+function Get-RelayPid {
+  if (-not (Test-Path -LiteralPath $relayPidFile)) { return 0 }
+  try { return [int](Get-Content -LiteralPath $relayPidFile -TotalCount 1) } catch { return 0 }
+}
+
+function Stop-Relay {
+  $relayPid = Get-RelayPid
+  if ($relayPid -le 0) { return }
+  try {
+    $proc = Get-Process -Id $relayPid -ErrorAction Stop
+    if ($proc.ProcessName -like 'node*') {
+      Stop-Process -Id $relayPid -Force -ErrorAction Stop
+      Write-Log ("restart: stopped relay pid {0}" -f $relayPid)
+    }
+  } catch { }
+  Remove-Item -LiteralPath $relayPidFile -Force -ErrorAction SilentlyContinue
+}
+
+function Start-Relay([string[]]$HostNames, [string]$NodeExe) {
+  if (-not (Test-Path -LiteralPath $relayScript)) {
+    Write-Log 'warn: lan-forward.mjs is missing; LAN access unavailable'
+    return $false
+  }
+  $argv = @("`"$relayScript`"", ($HostNames -join ','), "$Port", '127.0.0.1', "$Port")
+  try {
+    $relay = Start-Process -FilePath $NodeExe -ArgumentList $argv -WorkingDirectory $here `
+      -WindowStyle Hidden -PassThru -RedirectStandardOutput $relayOutLog -RedirectStandardError "$relayOutLog.err"
+  } catch {
+    Write-Log ("warn: relay launch failed: {0}" -f $_.Exception.Message)
+    return $false
+  }
+  for ($i = 0; $i -lt 24; $i++) {
+    Start-Sleep -Milliseconds 500
+    foreach ($hostName in $HostNames) {
+      if (Test-TcpHost $hostName $Port 400) {
+        Write-Log ("relay: {0}:{1} -> 127.0.0.1:{1} (pid {2})" -f $hostName, $Port, $relay.Id)
+        return $true
+      }
+    }
+    if ($relay.HasExited) { break }
+  }
+  Write-Log ("warn: relay did not come up on {0}:{1} (see lan-forward.log)" -f ($HostNames -join ','), $Port)
+  if (Test-Path -LiteralPath $relayLog) {
+    Get-Content -LiteralPath $relayLog -Tail 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Log ("relay: {0}" -f $_) }
+  }
+  return $false
+}
+
+function Format-LanUrl([string]$LocalUrl, [string]$HostName) {
+  return [regex]::Replace($LocalUrl, '^https?://[^/]+', "http://${HostName}:$Port")
+}
+
+# --- decide the mode --------------------------------------------------------
+if ($DryRun) { Write-Log ("run: port={0} dryrun=True restart={1} nolan={2}" -f $Port, [bool]$Restart, [bool]$NoLan) }
+else { Write-Log ("run: port={0} restart={1} nolan={2} user={3}" -f $Port, [bool]$Restart, [bool]$NoLan, $env:USERNAME) }
+
+if ((Get-Process -Id $PID).SessionId -eq 0) {
+  Write-Log 'skip: running in session 0 (no interactive user session yet)'
+  if ($DryRun) { Write-Output 'SKIP: session 0' }
+  exit 0
+}
+
+$lanAddrs = @()
+if (-not $NoLan) {
+  if ($LanAddress) {
+    $lanAddrs = @($LanAddress.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+  } else {
+    $lanAddrs = @(Resolve-LanIPv4s)
+  }
+  if ($lanAddrs.Count -eq 0) { Write-Log 'lan: no LAN IPv4 detected; staying loopback-only' }
+  else { Write-Log ("lan: addresses {0}" -f ($lanAddrs -join ', ')) }
+}
+$lanMode = $lanAddrs.Count -gt 0
+
+# --- optional restart: free both listeners ----------------------------------
+if ($Restart) {
+  Stop-Relay
+  $listeners = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+  foreach ($c in $listeners) {
+    try {
+      Stop-Process -Id $c.OwningProcess -Force -ErrorAction Stop
+      Write-Log ("restart: stopped pid {0}" -f $c.OwningProcess)
+    } catch {
+      Write-Log ("restart: failed to stop pid {0}: {1}" -f $c.OwningProcess, $_.Exception.Message)
+    }
+  }
+  if ($listeners.Count -gt 0) { Start-Sleep -Seconds 3 }
+}
+
+# --- already running? -------------------------------------------------------
+if (-not $Restart -and (Test-DshUp $Port)) {
+  Write-Log ("skip: 127.0.0.1:{0} already listening (server is up)" -f $Port)
+  if ($DryRun) { Write-Output ("SKIP: 127.0.0.1:{0} already listening" -f $Port) }
+  $existing = Get-AnnouncedUrl
+  if ($existing) {
+    if ($lanMode) { foreach ($a in $lanAddrs) { Write-Output ("LAN   : {0}" -f (Format-LanUrl $existing $a)) } }
+    Write-Output ("LOCAL : {0}" -f $existing)
+  }
+  exit 0
+}
+
+# --- resolve node -----------------------------------------------------------
+$node = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
+if (-not $node) {
+  foreach ($candidate in @("$env:ProgramFiles\nodejs\node.exe", "${env:ProgramFiles(x86)}\nodejs\node.exe", "$env:LOCALAPPDATA\Programs\nodejs\node.exe")) {
+    if ($candidate -and (Test-Path -LiteralPath $candidate)) { $node = $candidate; break }
+  }
+}
+if (-not $node -or -not (Test-Path -LiteralPath $node)) {
+  Write-Log 'error: node.exe not found (looked on PATH and in the usual install dirs)'
+  if ($DryRun) { Write-Output 'ERROR: node.exe not found' }
+  exit 2
+}
+
+# --- resolve @deepseek-ai/dsh entry (npx cache, newest first) ---------------
+$bin = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'npm-cache\_npx') -Directory -ErrorAction SilentlyContinue |
+  ForEach-Object { Join-Path $_.FullName 'node_modules\@deepseek-ai\dsh\lib\bin.js' } |
+  Where-Object { Test-Path -LiteralPath $_ } |
+  ForEach-Object { Get-Item -LiteralPath $_ } |
+  Sort-Object LastWriteTime -Descending |
+  Select-Object -First 1
+
+$useNpx = $false
+if (-not $bin) {
+  $npx = (Get-Command npx.cmd -ErrorAction SilentlyContinue).Source
+  if ($npx) {
+    $useNpx = $true
+    Write-Log 'warn: no cached dsh package found; falling back to npx'
+  } else {
+    Write-Log 'error: neither cached dsh package nor npx found'
+    exit 2
+  }
+}
+
+$wd = $WorkDir
+if (-not $wd) { $wd = (Get-Location).Path }
+if (-not (Test-Path -LiteralPath $wd)) { $wd = $env:USERPROFILE }
+
+# The listener stays on loopback; LAN mode only declares the LAN authorities as
+# trusted Hosts, which is what the /api fence and cookie authority need.
+function New-LaunchSpec([switch]$WithLanTrust) {
+  if ($useNpx) {
+    $exe  = $npx
+    $argv = @('-y', '@deepseek-ai/dsh', 'web', '--no-open', '--port', "$Port")
+  } else {
+    $exe  = $node
+    $argv = @("`"$($bin.FullName)`"", 'web', '--no-open', '--port', "$Port")
+  }
+  if ($WithLanTrust -and $lanAddrs.Count -gt 0) {
+    $argv += '--trusted-host'
+    $argv += $lanAddrs
+  }
+  return [pscustomobject]@{ Exe = $exe; Args = $argv }
+}
+
+$spec = New-LaunchSpec -WithLanTrust:$lanMode
+
+Write-Log ("resolved: exe={0} args={1} wd={2}" -f $spec.Exe, ($spec.Args -join ' '), $wd)
+if ($DryRun) {
+  Write-Output ("EXE  : {0}" -f $spec.Exe)
+  Write-Output ("ARG  : {0}" -f ($spec.Args -join ' '))
+  Write-Output ("WD   : {0}" -f $wd)
+  Write-Output ("MODE : {0}" -f $(if ($lanMode) { "loopback bind + trusted-host({0}) + relay" -f ($lanAddrs -join ',') } else { 'loopback only' }))
+  Write-Output ("LOCAL: http://127.0.0.1:{0}" -f $Port)
+  foreach ($a in $lanAddrs) { Write-Output ("LAN  : http://{0}:{1}" -f $a, $Port) }
+  Write-Output ("PORT : {0} (dsh up={1})" -f $Port, (Test-DshUp $Port))
+  exit 0
+}
+
+# --- launch hidden, detached, with output captured -------------------------
+function Start-Server($launchSpec) {
+  try {
+    return Start-Process -FilePath $launchSpec.Exe -ArgumentList $launchSpec.Args `
+      -WorkingDirectory $wd -WindowStyle Hidden -PassThru `
+      -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+  } catch {
+    # A locked log file must not cost the user their GUI.
+    Write-Log ("warn: redirect failed ({0}); starting without capture" -f $_.Exception.Message)
+    return Start-Process -FilePath $launchSpec.Exe -ArgumentList $launchSpec.Args `
+      -WorkingDirectory $wd -WindowStyle Hidden -PassThru
+  }
+}
+
+$proc = Start-Server $spec
+Write-Log ("launched pid={0} args={1}" -f $proc.Id, ($spec.Args -join ' '))
+
+# 'up' | 'exited' | 'timeout'. A slow start is not a failure: the first launch
+# after an upgrade can take minutes (observed 38s..155s), so only an early exit
+# means the bind was refused.
+function Wait-Listening([int]$seconds) {
+  for ($i = 1; $i -le $seconds; $i++) {
+    Start-Sleep -Seconds 1
+    if (Test-DshUp $Port) { return 'up' }
+    try { if ($proc.HasExited) { return 'exited' } } catch { }
+  }
+  if (Test-DshUp $Port) { return 'up' }
+  return 'timeout'
+}
+
+$state = Wait-Listening 300
+
+# Exited early (stale shim, bad flag, port conflict)? Retry once without the LAN
+# trust flag so the local GUI always comes back.
+if ($state -eq 'exited' -and $lanMode) {
+  Write-Log ("warn: exited before listening (exit={0}); retrying loopback-only" -f $proc.ExitCode)
+  Start-Sleep -Seconds 2
+  $lanMode = $false
+  $lanAddrs = @()
+  $spec = New-LaunchSpec
+  $proc = Start-Server $spec
+  Write-Log ("relaunched pid={0} loopback-only" -f $proc.Id)
+  $state = Wait-Listening 300
+}
+
+if ($state -eq 'exited') {
+  Write-Log ("error: process exited before listening (exit={0})" -f $proc.ExitCode)
+  if (Test-Path -LiteralPath $errLog) {
+    Get-Content -LiteralPath $errLog -Tail 8 -ErrorAction SilentlyContinue | ForEach-Object { Write-Log ("stderr: {0}" -f $_) }
+  }
+  exit 3
+}
+
+if ($state -eq 'timeout') {
+  Write-Log ("warn: not listening after 300s but pid {0} is alive; leaving it running" -f $proc.Id)
+  exit 4
+}
+
+Write-Log ("ok: pid={0} listening on 127.0.0.1:{1}" -f $proc.Id, $Port)
+
+# --- expose the LAN addresses (relay runs beside the listener) --------------
+if ($lanMode) {
+  $already = @($lanAddrs | Where-Object { Test-TcpHost $_ $Port 400 })
+  if ($already.Count -eq $lanAddrs.Count) {
+    Write-Log ("relay: already served on {0}" -f ($lanAddrs -join ', '))
+  } else {
+    if ($already.Count -gt 0) { Stop-Relay; Start-Sleep -Milliseconds 500 }
+    [void](Start-Relay $lanAddrs $node)
+  }
+}
+
+# --- publish the access URLs ------------------------------------------------
+# The printed URL carries this process's token (process-wide, not bound to an
+# authority) and every LAN host is a trusted authority, so one token works on all
+# URLs. lan-url.txt lists the phone URLs first.
+$localUrl = ''
+for ($i = 0; $i -lt 180; $i++) {
+  $localUrl = Get-AnnouncedUrl
+  if ($localUrl) { break }
+  Start-Sleep -Seconds 1
+}
+
+if ($localUrl) {
+  $lanUrls = @()
+  if ($lanMode) { foreach ($a in $lanAddrs) { $lanUrls += (Format-LanUrl $localUrl $a) } }
+  Write-Log ("url local: {0}" -f $localUrl)
+  foreach ($u in $lanUrls) { Write-Log ("url lan  : {0}" -f $u) }
+  Set-Content -LiteralPath $urlFile -Encoding ASCII -Value (@($lanUrls) + @($localUrl))
+  $forClipboard = if ($lanUrls.Count -gt 0) { $lanUrls[0] } else { $localUrl }
+  try { Set-Clipboard -Value $forClipboard } catch { }
+  foreach ($u in $lanUrls) { Write-Output ("LAN   : {0}" -f $u) }
+  Write-Output ("LOCAL : {0}" -f $localUrl)
+} else {
+  Write-Log 'warn: server is listening but no URL line was captured (see dsh-web.out.log)'
+  if (Test-Path -LiteralPath $outLog) {
+    Get-Content -LiteralPath $outLog -Tail 5 -ErrorAction SilentlyContinue | ForEach-Object { Write-Log ("stdout: {0}" -f $_) }
+  }
+}
+
+exit 0

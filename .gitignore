@@ -1,0 +1,8 @@
+# runtime artifacts
+*.log
+*.log.err
+*.pid
+lan-url.txt
+
+# generated autostart entry (points at an absolute local path)
+dsh-web-autostart.vbs

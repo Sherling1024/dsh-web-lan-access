@@ -1,0 +1,143 @@
+# dsh-web-lan-access
+
+让 **DeepSeek Harness（DSH）Web GUI** 在**保留 `http://127.0.0.1:3080` 照常可用**的前提下，同时能被同一网络里的手机 / 平板访问：
+
+```
+本机:  http://127.0.0.1:3080/            ← 原样，不动
+手机:  http://10.194.113.12:3080/        ← 新增，同一 Wi-Fi 直接打开
+```
+
+纯 Windows + PowerShell 5.1 + Node.js，无第三方依赖、不需要常驻后台服务，也不需要把 DSH 换成别的启动方式。
+
+---
+
+## 为什么不能简单地「绑到局域网 IP」
+
+DSH 的 web 监听有两道硬约束（`@deepseek-ai/dsh` 内部实现）：
+
+1. **`--host` 只接受一个具体地址，且拒绝 `0.0.0.0`**。
+   上游的理由很明确：绑定所有网卡等于把远程代码执行能力暴露给整个网络。
+   于是 `--host <局域网IP>` 虽然能让手机连上，却会让 `127.0.0.1:3080` 直接失效——
+   本机浏览器也得改用它，这通常不可接受。
+2. **`/api` 有 Host / Origin 栅栏**，只接受：loopback、监听器自己的绑定地址、`--trusted-host` 列出的 authority；
+   并且要求 **Origin 与 Host 属于同一 authority**（`originUrl.host === hostUrl.host`）。
+   所以「前面挂一个会改写 Host 的反向代理」（例如 `cloudflared --http-host-header`）会被 **403** 拒掉。
+
+还有第三个容易忽略的点：**登录 cookie 是按 authority 派生的**
+（cookie 名 `dsh-auth-<hash(authority)>`，载荷里带 `authority`），
+所以手机和本机各拿各的 cookie，一个进程级启动 token 对两者都有效——这正好可以被利用。
+
+## 思路：把「监听」和「可达」拆开
+
+```
+手机 ──HTTP──▶ 192.168.42.10:3080 ┐
+                                   ├─ lan-forward.mjs ──TCP 原样转发──▶ 127.0.0.1:3080 ──▶ DSH
+本机 ──HTTP──▶ 127.0.0.1:3080  ────┘                                  (Host/Origin 未被改写)
+```
+
+三件事配合：
+
+| 部件 | 作用 |
+| --- | --- |
+| DSH 照旧绑 `127.0.0.1`（不传 `--host`） | 本机访问行为完全不变 |
+| 启动参数加 `--trusted-host <每个局域网 IPv4>` | 让这些 authority 通过 `/api` 的 Host 栅栏（该参数可变参、可重复） |
+| `lan-forward.mjs` 在每个局域网地址上同端口做**字节级 TCP 转发** | 不改任何 HTTP 头 → Host/Origin 原样到达 → 「Origin 同 authority」自动成立，cookie 也按各自的 Host 正常派生 |
+
+结果：一个 DSH 进程、一个 token、两条访问路径、两套互不干扰的 cookie。
+
+## 快速开始
+
+```powershell
+# 1. 直接跑一次（自动探测局域网 IPv4，启动 DSH + 转发，打印访问链接）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\start-dsh-web.ps1
+
+# 2. 让它在每次登录 Windows 后自动启动（可选）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install-autostart.ps1
+```
+
+跑完会打印并写入 `lan-url.txt`（第一行是手机链接，已复制到剪贴板）：
+
+```
+LAN   : http://10.194.113.12:3080/?token=xxxx
+LOCAL : http://127.0.0.1:3080/?token=xxxx
+```
+
+把这个链接发到手机（微信文件传输助手 / QQ 等）打开一次，DSH 会给该 authority 种一个 **30 天**有效 cookie，
+之后直接访问 `http://10.194.113.12:3080/` 就行。
+
+## 文件说明
+
+| 文件 | 作用 |
+| --- | --- |
+| `start-dsh-web.ps1` | 主启动器：探测 IP → 启动 DSH（带 `--trusted-host`）→ 等监听 → 起 TCP 转发 → 取带 token 的 URL |
+| `lan-forward.mjs` | TCP 转发器：`node lan-forward.mjs <监听IP逗号分隔> <端口> 127.0.0.1 <端口>` |
+| `lan-restart.cmd` | 双击重启（换 Wi-Fi / 重启电脑 / 升级 DSH 之后用） |
+| `install-autostart.ps1` | 在「启动」文件夹里放一个隐藏启动项（`-Remove` 撤销） |
+| `allow-dsh-firewall.ps1` | 仅当手机连不上时才需要：提权添加端口的入站放行规则 |
+| `lan-url.txt` | **运行产物**（已 gitignore）：最近一次的访问链接，含 token，等于密码 |
+| `*.log` | **运行产物**（已 gitignore）：`start-dsh-web.log` / `lan-forward.log` / `dsh-web.out.log` 等 |
+
+## 常用参数
+
+```powershell
+.\start-dsh-web.ps1                        # 启动（已在跑则跳过，幂等）
+.\start-dsh-web.ps1 -Restart               # 结束监听+转发后重启，重新探测 IP
+.\start-dsh-web.ps1 -NoLan                 # 只回 loopback，不信任任何局域网 authority
+.\start-dsh-web.ps1 -LanAddress 10.0.0.5,192.168.1.7   # 手动指定地址（多网卡/固定 IP 场景）
+.\start-dsh-web.ps1 -Port 4000             # 换端口
+.\start-dsh-web.ps1 -DryRun                # 只打印将要执行什么，不启动
+Get-Content .\lan-url.txt                  # 取当前链接
+```
+
+## 行为细节（都是踩过坑之后才这么写的）
+
+- **多网卡**：自动收集所有「已连通 + 有默认网关 + 非虚拟网卡（WSL/Hyper-V/VMware/VirtualBox/Tailscale）」的 IPv4，
+  去重后**全部**加进 `--trusted-host` 并**全部**起转发，因此有线 + 无线同时在线的笔记本，两个网段都能开。
+  探测不到就优雅退回 loopback，不会启动失败。
+- **慢启动不是失败**：DSH 冷启动实测 38s~155s，所以最多等 300s；只有「进程在监听前就退出」才算失败，
+  那时会自动**去掉 `--trusted-host` 重试一次**，保证本机 GUI 一定能回来。
+- **幂等**：端口已有监听就直接退出并打印现成链接，可被开机项 / 快捷键反复触发，不会起第二个实例。
+- **会话 0 直接退出**：开机但还没登录时触发没有任何意义，跳过以免留下「能动但驱动不了桌面会话」的僵尸进程。
+- **转发器独立存活**：`EADDRINUSE` 视为「已有转发」并退出；`EADDRNOTAVAIL`（IP 还没就绪 / 换网络短暂消失）每 15s 重试，恢复后自动接上。
+- 不自动打开浏览器（`--no-open`）。
+
+## 已验证（Windows 11 + DSH 0.2.2-rc.5 + Node 22）
+
+| 检查项 | 结果 |
+| --- | --- |
+| 本机 `http://127.0.0.1:3080/?token=` | `303` + 种 cookie |
+| 手机路径 `http://<LAN-IP>:3080/?token=`（经转发） | `303` → 带 cookie `GET /` **200 / 44058 字节** |
+| 第二张网卡（有线 + 无线同时在线） | 同样 `303` → `200` |
+| 经转发带 cookie 请求 `/api/...` | `404`（不是 `403`，说明通过了栅栏） |
+| 伪造 `Host: evil.example` | **403**（栅栏仍在生效） |
+| WebSocket `/api/remote.mux` | **101 Switching Protocols**（前端功能完整，不只是能看首页） |
+| 转发是否改写头 | 否，纯 TCP；`Host`/`Origin` 原样到达 |
+
+## 排障
+
+手机打不开时按顺序查：
+
+1. **同一网段吗** —— 电脑 `lan-url.txt` 里的 IP 与手机 Wi-Fi 是否同一网段（例如都是 `192.168.x` / `10.194.x`）。
+2. **两个监听都在吗** ——
+   ```powershell
+   Get-NetTCPConnection -LocalPort 3080 -State Listen |
+     ForEach-Object { "{0}:{1} pid={2}" -f $_.LocalAddress, $_.LocalPort, $_.OwningProcess }
+   ```
+   应看到 `127.0.0.1`（DSH）与局域网 IP（转发器）各一条。只有前者 → 转发器没起来，看 `lan-forward.log`。
+3. **防火墙拦了吗** —— 以管理员身份运行 `.\allow-dsh-firewall.ps1`。
+4. **IP 变了** —— 换 Wi-Fi / 路由器重新分配 / VPN 启动后，再跑一次 `lan-restart.cmd`。
+5. **token 过期 / 换了进程** —— 每次重启 DSH 进程都会换 token，但已种下的 cookie 在 30 天内仍有效；彻底不行就用 `lan-url.txt` 里的新链接。
+
+`start-dsh-web.log` 是启动器的完整流水，`dsh-web.err.log` 是 DSH 自己的 stderr，两者通常足以定位问题。
+
+## 安全边界
+
+- 本方案只把 GUI 暴露给**同一局域网**。要跨网络（4G / 别人的 Wi-Fi）访问，请用 **Tailscale**（组虚拟局域网，自己的设备之间直连）
+  或 **Cloudflare 隧道**——注意隧道必须**保留浏览器 Host 头**并把隧道域名加进 `--trusted-host`，否则 `/api` 会被 403。
+- `lan-url.txt` 与打印出来的链接里的 `token` 就是登录凭证，等同于密码，不要发到公开群 / 截图 / 公共仓库。
+- DSH 的 web 端能执行代码（它就是编码代理的界面），所以「信任名单」这种事必须清楚自己在放宽什么：
+  `--trusted-host` 只应列出你当前局域网里的地址，不要让 `-LanAddress` 指向不受控的网段。
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。
