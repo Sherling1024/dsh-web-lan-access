@@ -1,5 +1,18 @@
 # dsh-web-lan-access
 
+![适用场景：局域网专用](https://img.shields.io/badge/%E9%80%82%E7%94%A8%E5%9C%BA%E6%99%AF-%E5%B1%80%E5%9F%9F%E7%BD%91%E4%B8%93%E7%94%A8-blue)
+![平台：Windows](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%2010%2F11-0078D4)
+![依赖：Node.js](https://img.shields.io/badge/%E4%BE%9D%E8%B5%96-Node.js%2018%2B-339933)
+
+> **🏷️ 标签：局域网专用（可用于校园网、家庭内网络等）**
+>
+> 本仓库解决的是「**同一个局域网内**（同一个 Wi-Fi、宿舍/家里同一个路由器、校园网同一网段）从手机访问电脑上的 DSH Web」。
+> 前提是手机与电脑能互相看到对方的内网 IP（`192.168.x.x` / `10.x.x.x`）。
+>
+> 如果你要在**互联网上任意位置**访问（4G/5G、异地），局域网方案覆盖不到——那需要一层虚拟专网，
+> 推荐 [Tailscale](https://tailscale.com/)：把电脑和手机加进同一个 tailnet，电脑上多出一张 `100.64.0.0/10` 的网卡，
+> 本方案只需把该地址加进信任名单和转发列表即可复用（见 README 末尾「跨互联网访问」）。
+
 让 **DeepSeek Harness（DSH）Web GUI** 在**保留 `http://127.0.0.1:3080` 照常可用**的前提下，同时能被同一网络里的手机 / 平板访问：
 
 ```
