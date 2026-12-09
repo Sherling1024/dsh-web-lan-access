@@ -1,31 +1,25 @@
 # start-dsh-web.ps1
-# Hidden, idempotent launcher for the DeepSeek Harness (DSH) web GUI that keeps
-# http://127.0.0.1:3080 working AND makes it reachable from phones/tablets on the
-# same network.
+# Hidden, idempotent launcher for the DeepSeek Harness web GUI.
 #
-# The trick is to separate "listen" from "reachable":
-#   * DSH keeps binding 127.0.0.1 (no --host), so the local URL is untouched;
-#   * every LAN IPv4 is declared with --trusted-host so the /api Host fence
-#     accepts it (and the per-authority cookie is minted for it);
-#   * lan-forward.mjs relays each LAN address:3080 -> 127.0.0.1:3080 at the TCP
-#     byte level, so Host/Origin arrive exactly as the browser sent them.
-# A normal HTTP reverse proxy cannot do this: rewriting Host makes Origin a
-# different authority than Host, and DSH answers 403.
+# Two goals at once:
+#   1. http://127.0.0.1:3080 keeps working exactly as before (loopback bind).
+#   2. Phones/tablets on the same network can open http://<LAN-IP>:3080/ too.
+# Reached by NOT moving the bind address: DSH stays on 127.0.0.1, is told that
+# the LAN authorities are trusted (--trusted-host), and lan-forward.mjs relays
+# each LAN port byte-for-byte onto the loopback port. Host/Origin reach DSH
+# untouched, so its same-authority Origin check and per-authority cookie handling
+# stay valid for the local browser and for every LAN address at once.
 #
-# Usage
-#   powershell -NoProfile -ExecutionPolicy Bypass -File start-dsh-web.ps1
-#   ... -DryRun                 print the plan, start nothing
-#   ... -Restart                stop listener + relay, relaunch (re-detects IPs)
-#   ... -NoLan                  loopback only (original behaviour)
-#   ... -LanAddress 10.0.0.5,192.168.1.7   pin addresses instead of detecting
-#   ... -Port 4000              use another port
-#
-# Logs, pid file and access URLs are written next to this script.
+# Manual use:   powershell -NoProfile -ExecutionPolicy Bypass -File start-dsh-web.ps1
+# Dry run:      ... -DryRun                 (print the plan, start nothing)
+# Restart now:  ... -Restart                (stop listener + relay, relaunch)
+# Local only:   ... -Restart -NoLan         (original behaviour: no relay, no trust)
+# Pin address:  ... -LanAddress 10.194.113.12
 
 [CmdletBinding()]
 param(
   [int]$Port = 3080,
-  [string]$WorkDir = '',
+  [string]$WorkDir = 'D:\Users\22856\Desktop\DeepSeek-Harness',
   [string]$LanAddress = '',
   [switch]$NoLan,
   [switch]$Restart,
@@ -34,20 +28,25 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$here         = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
-$logFile      = Join-Path $here 'start-dsh-web.log'
-$outLog       = Join-Path $here 'dsh-web.out.log'
-$errLog       = Join-Path $here 'dsh-web.err.log'
-$relayScript  = Join-Path $here 'lan-forward.mjs'
-$relayPidFile = Join-Path $here 'lan-forward.pid'
-$relayLog     = Join-Path $here 'lan-forward.log'
-$relayOutLog  = Join-Path $here 'lan-forward.out.log'
-$urlFile      = Join-Path $here 'lan-url.txt'
+$autostartDir = Join-Path $env:USERPROFILE '.dsh\autostart'
+$logFile      = Join-Path $autostartDir 'start-dsh-web.log'
+$outLog       = Join-Path $autostartDir 'dsh-web.out.log'
+$errLog       = Join-Path $autostartDir 'dsh-web.err.log'
+$relayScript  = Join-Path $autostartDir 'lan-forward.mjs'
+$relayPidFile = Join-Path $autostartDir 'lan-forward.pid'
+$relayLog     = Join-Path $autostartDir 'lan-forward.log'
+$relayOutLog  = Join-Path $autostartDir 'lan-forward.out.log'
+$urlFile      = Join-Path $autostartDir 'lan-url.txt'
+New-Item -ItemType Directory -Force -Path $autostartDir | Out-Null
 
 function Write-Log([string]$Message) {
   try {
     Add-Content -LiteralPath $logFile -Encoding UTF8 -Value ('{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message)
   } catch { }
+}
+
+function Test-DshUp([int]$PortNumber) {
+  return (Test-TcpHost '127.0.0.1' $PortNumber 500)
 }
 
 function Test-TcpHost([string]$HostName, [int]$PortNumber, [int]$TimeoutMs = 500) {
@@ -63,10 +62,8 @@ function Test-TcpHost([string]$HostName, [int]$PortNumber, [int]$TimeoutMs = 500
   }
 }
 
-function Test-DshUp([int]$PortNumber) { return (Test-TcpHost '127.0.0.1' $PortNumber 500) }
-
-# LAN addresses a phone could use: IPv4 on an up, non-virtual adapter that owns
-# a default route. A laptop with Wi-Fi and Ethernet up serves both at once.
+# Addresses phones may use: IPv4 on an up, non-virtual adapter that owns a
+# default route. A laptop with Wi-Fi and Ethernet up serves both at once.
 function Resolve-LanIPv4s {
   $found = New-Object System.Collections.Generic.List[string]
   try {
@@ -117,6 +114,36 @@ function Resolve-TailscaleIPv4s {
   return $found.ToArray()
 }
 
+# Tailscale's service starts at boot, but the tailnet interface (100.x) appears a
+# few seconds later. If DSH is launched at logon it would otherwise bake a
+# listener/trusted-host list without the tailnet address and stay LAN-only until
+# the next restart, so give it a bounded chance to come up first.
+function Wait-TailscaleReady {
+  param([int]$TimeoutSec = 90)
+  $svc = Get-Service -Name 'Tailscale' -ErrorAction SilentlyContinue
+  if (-not $svc -or $svc.Status -ne 'Running') { return }
+  $tsExe = 'C:\Program Files\Tailscale\tailscale.exe'
+  if (Test-Path -LiteralPath $tsExe) {
+    $st = (& $tsExe status 2>&1 | Out-String)
+    if ($st -match 'Logged out|NeedsLogin|no current Tailscale IPs') {
+      Write-Log 'tailscale: service running but not signed in; skipping wait'
+      return
+    }
+  }
+  $deadline = (Get-Date).AddSeconds($TimeoutSec)
+  $waited = 0
+  while ((Get-Date) -lt $deadline) {
+    if (@(Resolve-TailscaleIPv4s).Count -gt 0) {
+      if ($waited -gt 0) { Write-Log ("tailscale: ready after {0}s" -f $waited) }
+      return
+    }
+    if ($waited -eq 0) { Write-Log ("tailscale: waiting for tailnet address (up to {0}s)" -f $TimeoutSec) }
+    Start-Sleep -Seconds 3
+    $waited += 3
+  }
+  Write-Log ("tailscale: still no tailnet address after {0}s; continuing without it" -f $TimeoutSec)
+}
+
 function Get-AnnouncedUrl {
   if (-not (Test-Path -LiteralPath $outLog)) { return '' }
   $hit = Select-String -LiteralPath $outLog -Pattern 'dsh web:\s+(https?://\S+)' -AllMatches -ErrorAction SilentlyContinue |
@@ -150,7 +177,7 @@ function Start-Relay([string[]]$HostNames, [string]$NodeExe) {
   }
   $argv = @("`"$relayScript`"", ($HostNames -join ','), "$Port", '127.0.0.1', "$Port")
   try {
-    $relay = Start-Process -FilePath $NodeExe -ArgumentList $argv -WorkingDirectory $here `
+    $relay = Start-Process -FilePath $NodeExe -ArgumentList $argv -WorkingDirectory $autostartDir `
       -WindowStyle Hidden -PassThru -RedirectStandardOutput $relayOutLog -RedirectStandardError "$relayOutLog.err"
   } catch {
     Write-Log ("warn: relay launch failed: {0}" -f $_.Exception.Message)
@@ -192,6 +219,7 @@ if (-not $NoLan) {
   if ($LanAddress) {
     $lanAddrs = @($LanAddress.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
   } else {
+    Wait-TailscaleReady
     $lanAddrs = @(Resolve-LanIPv4s)
     $tsAddrs = @(Resolve-TailscaleIPv4s)
     foreach ($ts in $tsAddrs) {
@@ -234,13 +262,9 @@ if (-not $Restart -and (Test-DshUp $Port)) {
 
 # --- resolve node -----------------------------------------------------------
 $node = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
-if (-not $node) {
-  foreach ($candidate in @("$env:ProgramFiles\nodejs\node.exe", "${env:ProgramFiles(x86)}\nodejs\node.exe", "$env:LOCALAPPDATA\Programs\nodejs\node.exe")) {
-    if ($candidate -and (Test-Path -LiteralPath $candidate)) { $node = $candidate; break }
-  }
-}
-if (-not $node -or -not (Test-Path -LiteralPath $node)) {
-  Write-Log 'error: node.exe not found (looked on PATH and in the usual install dirs)'
+if (-not $node) { $node = 'D:\Program Files\nodejs\node.exe' }
+if (-not (Test-Path -LiteralPath $node)) {
+  Write-Log ("error: node.exe not found (tried PATH and {0})" -f $node)
   if ($DryRun) { Write-Output 'ERROR: node.exe not found' }
   exit 2
 }
@@ -266,11 +290,10 @@ if (-not $bin) {
 }
 
 $wd = $WorkDir
-if (-not $wd) { $wd = (Get-Location).Path }
 if (-not (Test-Path -LiteralPath $wd)) { $wd = $env:USERPROFILE }
 
-# The listener stays on loopback; LAN mode only declares the LAN authorities as
-# trusted Hosts, which is what the /api fence and cookie authority need.
+# The listener stays on loopback; lan mode only declares the LAN authorities as
+# trusted Hosts, which the /api fence and the cookie authority derivation need.
 function New-LaunchSpec([switch]$WithLanTrust) {
   if ($useNpx) {
     $exe  = $npx
@@ -318,8 +341,8 @@ $proc = Start-Server $spec
 Write-Log ("launched pid={0} args={1}" -f $proc.Id, ($spec.Args -join ' '))
 
 # 'up' | 'exited' | 'timeout'. A slow start is not a failure: the first launch
-# after an upgrade can take minutes (observed 38s..155s), so only an early exit
-# means the bind was refused.
+# after an upgrade can take minutes (past runs took 38s and 155s), so only an
+# early exit means the bind was refused.
 function Wait-Listening([int]$seconds) {
   for ($i = 1; $i -le $seconds; $i++) {
     Start-Sleep -Seconds 1
@@ -372,9 +395,9 @@ if ($lanMode) {
 }
 
 # --- publish the access URLs ------------------------------------------------
-# The printed URL carries this process's token (process-wide, not bound to an
-# authority) and every LAN host is a trusted authority, so one token works on all
-# URLs. lan-url.txt lists the phone URLs first.
+# The printed URL carries this process's token (global to the process, not bound
+# to an authority), and every LAN host is a trusted authority, so one token works
+# on all URLs. lan-url.txt lists the phone URLs first.
 $localUrl = ''
 for ($i = 0; $i -lt 180; $i++) {
   $localUrl = Get-AnnouncedUrl

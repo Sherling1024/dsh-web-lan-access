@@ -163,6 +163,26 @@ Get-Content .\lan-url.txt                  # 取当前链接
    `http://100.x.y.z:3080/?token=…`。
 5. 手机开着 Tailscale，打开那条链接即可 —— 和局域网用法一模一样（cookie 30 天有效，下次直接开）。
 
+### 开机自启（Tailscale 侧）
+
+Tailscale 装上后**不需要往「启动」文件夹里加任何东西**，它的 Windows 服务本身就是开机自启的：
+
+```powershell
+Get-Service Tailscale        # Status: Running, StartType: Automatic
+& "C:\Program Files\Tailscale\tailscale.exe" set --unattended   # 注销/无人登录也保持在线
+& "C:\Program Files\Tailscale\tailscale.exe" debug prefs | Select-String ForceDaemon  # true
+```
+
+`set --unattended` 等价于 GUI 菜单里的 **Run unattended**：不加它，节点会在最后一个用户注销后掉线；加上后 tailnet 一直在线，随时可以从手机连回来。
+
+启动器这边也做了对应处理：开机/登录时它会**最多等 90 秒**让 tailnet 地址出现（日志里是
+`tailscale: waiting for tailnet address (up to 90s)` → `tailscale: ready after Ns`），
+避免 DSH 比 Tailscale 先起来、只拿到局域网地址而漏掉 `100.x`。若 Tailscale 未登录，
+日志会写 `tailscale: service running but not signed in; skipping wait` 并正常继续。
+
+一个已知边界：DSH 本身仍然是**登录后**才启动的（会话 0 会主动退出）。所以「开机但还没登录」
+这个窗口里，tailnet 在线、`3080` 端口没起来 —— 这是有意设计，DSH 需要交互式会话才能跑。
+
 要点：
 
 - DSH 仍然只监听 `127.0.0.1`，Tailscale 地址由同一个转发器负责，本机 `127.0.0.1:3080` 不受影响。
