@@ -23,6 +23,7 @@ param(
   [string]$LanAddress = '',
   [switch]$NoLan,
   [switch]$Restart,
+  [switch]$NoWatch,
   [switch]$DryRun
 )
 
@@ -45,6 +46,10 @@ $announceErrLog  = Join-Path $autostartDir 'lan-announce.err.log'
 # argument, so a network change (campus DHCP, a new hotspot subnet) needs a
 # restart to be trusted; this file lets the next run say so out loud.
 $addrsFile       = Join-Path $autostartDir 'lan-addrs.txt'
+$watchScript     = Join-Path $autostartDir 'lan-watch.mjs'
+$watchPidFile    = Join-Path $autostartDir 'lan-watch.pid'
+$watchOutLog     = Join-Path $autostartDir 'lan-watch.out.log'
+$watchErrLog     = Join-Path $autostartDir 'lan-watch.err.log'
 New-Item -ItemType Directory -Force -Path $autostartDir | Out-Null
 
 function Write-Log([string]$Message) {
@@ -258,6 +263,47 @@ function Start-Announce([string[]]$HostNames, [string]$NodeExe) {
   return $false
 }
 
+function Get-WatchPid {
+  if (-not (Test-Path -LiteralPath $watchPidFile)) { return 0 }
+  try { return [int](Get-Content -LiteralPath $watchPidFile -TotalCount 1) } catch { return 0 }
+}
+
+# Keeps LAN access working across network changes. It cannot widen --trusted-host
+# at runtime, so a settled-but-untrusted address means one restart - with a
+# cooldown and a settle delay, so it never becomes a restart loop.
+function Start-Watch([string]$NodeExe) {
+  if ($NoWatch) { Write-Log 'watch: disabled by -NoWatch'; return $false }
+  if (-not (Test-Path -LiteralPath $watchScript)) {
+    Write-Log 'warn: lan-watch.mjs is missing; network changes will not be followed'
+    return $false
+  }
+  $existing = Get-WatchPid
+  if ($existing -gt 0) {
+    try {
+      $proc = Get-Process -Id $existing -ErrorAction Stop
+      if ($proc.ProcessName -like 'node*') {
+        Write-Log ("watch: already running (pid {0})" -f $existing)
+        return $true
+      }
+    } catch { }
+  }
+  $argv = @("`"$watchScript`"", "$Port", "`"$autostartDir`"")
+  try {
+    $proc = Start-Process -FilePath $NodeExe -ArgumentList $argv -WorkingDirectory $autostartDir `
+      -WindowStyle Hidden -PassThru -RedirectStandardOutput $watchOutLog -RedirectStandardError $watchErrLog
+  } catch {
+    Write-Log ("warn: watch launch failed: {0}" -f $_.Exception.Message)
+    return $false
+  }
+  Start-Sleep -Milliseconds 800
+  if ($proc.HasExited) {
+    Write-Log 'warn: watch exited immediately (see lan-watch.err.log)'
+    return $false
+  }
+  Write-Log ("watch: watching for network changes (pid {0})" -f $proc.Id)
+  return $true
+}
+
 function Format-LanUrl([string]$LocalUrl, [string]$HostName) {
   return [regex]::Replace($LocalUrl, '^https?://[^/]+', "http://${HostName}:$Port")
 }
@@ -328,6 +374,9 @@ if (-not $Restart -and (Test-DshUp $Port)) {
     }
   }
   if ($lanMode) {
+    $anchorNode = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
+    if (-not $anchorNode) { $anchorNode = 'D:\Program Files\nodejs\node.exe' }
+    [void](Start-Watch $anchorNode)
     $trustedThen = @()
     if (Test-Path -LiteralPath $addrsFile) { $trustedThen = @(Get-Content -LiteralPath $addrsFile | Where-Object { $_ }) }
     $drift = @($lanAddrs | Where-Object { $trustedThen -notcontains $_ })
@@ -505,5 +554,8 @@ if ($localUrl) {
     Get-Content -LiteralPath $outLog -Tail 5 -ErrorAction SilentlyContinue | ForEach-Object { Write-Log ("stdout: {0}" -f $_) }
   }
 }
+
+# --- follow later network changes -------------------------------------------
+[void](Start-Watch $node)
 
 exit 0
