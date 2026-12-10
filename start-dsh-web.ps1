@@ -41,6 +41,10 @@ $announceScript = Join-Path $autostartDir 'lan-announce.mjs'
 $announcePidFile = Join-Path $autostartDir 'lan-announce.pid'
 $announceOutLog  = Join-Path $autostartDir 'lan-announce.out.log'
 $announceErrLog  = Join-Path $autostartDir 'lan-announce.err.log'
+# Addresses this DSH process was launched trusting. --trusted-host is a startup
+# argument, so a network change (campus DHCP, a new hotspot subnet) needs a
+# restart to be trusted; this file lets the next run say so out loud.
+$addrsFile       = Join-Path $autostartDir 'lan-addrs.txt'
 New-Item -ItemType Directory -Force -Path $autostartDir | Out-Null
 
 function Write-Log([string]$Message) {
@@ -232,7 +236,7 @@ function Start-Announce([string[]]$HostNames, [string]$NodeExe) {
     return $false
   }
   $announcePort = $Port + 1
-  $argv = @("`"$announceScript`"", ($HostNames -join ','), "$announcePort", "`"$urlFile`"", "`"$announcePidFile`"")
+  $argv = @("`"$announceScript`"", ($HostNames -join ','), "$announcePort", "`"$urlFile`"", "`"$announcePidFile`"", "$Port")
   try {
     $proc = Start-Process -FilePath $NodeExe -ArgumentList $argv -WorkingDirectory $autostartDir `
       -WindowStyle Hidden -PassThru -RedirectStandardOutput $announceOutLog -RedirectStandardError $announceErrLog
@@ -321,6 +325,16 @@ if (-not $Restart -and (Test-DshUp $Port)) {
       $lazyNode = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
       if (-not $lazyNode) { $lazyNode = 'D:\Program Files\nodejs\node.exe' }
       [void](Start-Announce $tsAddrs $lazyNode)
+    }
+  }
+  if ($lanMode) {
+    $trustedThen = @()
+    if (Test-Path -LiteralPath $addrsFile) { $trustedThen = @(Get-Content -LiteralPath $addrsFile | Where-Object { $_ }) }
+    $drift = @($lanAddrs | Where-Object { $trustedThen -notcontains $_ })
+    if ($drift.Count -gt 0) {
+      Write-Log ("drift: current addresses [{0}] are not trusted by the running server [{1}]" -f ($lanAddrs -join ', '), ($trustedThen -join ', '))
+      Write-Output ("DRIFT : server trusts [{0}], machine now has [{1}]" -f ($trustedThen -join ', '), ($lanAddrs -join ', '))
+      Write-Output '        run this script with -Restart (or double-click 局域网访问DSH.cmd) to follow the change'
     }
   }
   exit 0
@@ -479,6 +493,8 @@ if ($localUrl) {
   Write-Log ("url local: {0}" -f $localUrl)
   foreach ($u in $lanUrls) { Write-Log ("url lan  : {0}" -f $u) }
   Set-Content -LiteralPath $urlFile -Encoding ASCII -Value (@($lanUrls) + @($localUrl))
+  if ($lanMode) { Set-Content -LiteralPath $addrsFile -Encoding ASCII -Value @($lanAddrs) }
+  elseif (Test-Path -LiteralPath $addrsFile) { Remove-Item -LiteralPath $addrsFile -Force -ErrorAction SilentlyContinue }
   $forClipboard = if ($lanUrls.Count -gt 0) { $lanUrls[0] } else { $localUrl }
   try { Set-Clipboard -Value $forClipboard } catch { }
   foreach ($u in $lanUrls) { Write-Output ("LAN   : {0}" -f $u) }
