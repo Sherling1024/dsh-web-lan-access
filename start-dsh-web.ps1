@@ -37,6 +37,10 @@ $relayPidFile = Join-Path $autostartDir 'lan-forward.pid'
 $relayLog     = Join-Path $autostartDir 'lan-forward.log'
 $relayOutLog  = Join-Path $autostartDir 'lan-forward.out.log'
 $urlFile      = Join-Path $autostartDir 'lan-url.txt'
+$announceScript = Join-Path $autostartDir 'lan-announce.mjs'
+$announcePidFile = Join-Path $autostartDir 'lan-announce.pid'
+$announceOutLog  = Join-Path $autostartDir 'lan-announce.out.log'
+$announceErrLog  = Join-Path $autostartDir 'lan-announce.err.log'
 New-Item -ItemType Directory -Force -Path $autostartDir | Out-Null
 
 function Write-Log([string]$Message) {
@@ -200,6 +204,56 @@ function Start-Relay([string[]]$HostNames, [string]$NodeExe) {
   return $false
 }
 
+function Get-AnnouncePid {
+  if (-not (Test-Path -LiteralPath $announcePidFile)) { return 0 }
+  try { return [int](Get-Content -LiteralPath $announcePidFile -TotalCount 1) } catch { return 0 }
+}
+
+function Stop-Announce {
+  $announcePid = Get-AnnouncePid
+  if ($announcePid -le 0) { return }
+  try {
+    $proc = Get-Process -Id $announcePid -ErrorAction Stop
+    if ($proc.ProcessName -like 'node*') {
+      Stop-Process -Id $announcePid -Force -ErrorAction Stop
+      Write-Log ("restart: stopped announce pid {0}" -f $announcePid)
+    }
+  } catch { }
+  Remove-Item -LiteralPath $announcePidFile -Force -ErrorAction SilentlyContinue
+}
+
+# A read-only page on the tailnet (port+1) that always shows the CURRENT LAN URL.
+# The phone hosts the hotspot, so it re-randomizes 192.168.X.0/24 every time the
+# hotspot restarts; the tailnet address never changes, so this is the one stable
+# place to ask "what is today's LAN link?". Skipped when there is no tailnet.
+function Start-Announce([string[]]$HostNames, [string]$NodeExe) {
+  if (-not (Test-Path -LiteralPath $announceScript)) {
+    Write-Log 'warn: lan-announce.mjs is missing; address board unavailable'
+    return $false
+  }
+  $announcePort = $Port + 1
+  $argv = @("`"$announceScript`"", ($HostNames -join ','), "$announcePort", "`"$urlFile`"", "`"$announcePidFile`"")
+  try {
+    $proc = Start-Process -FilePath $NodeExe -ArgumentList $argv -WorkingDirectory $autostartDir `
+      -WindowStyle Hidden -PassThru -RedirectStandardOutput $announceOutLog -RedirectStandardError $announceErrLog
+  } catch {
+    Write-Log ("warn: announce launch failed: {0}" -f $_.Exception.Message)
+    return $false
+  }
+  for ($i = 0; $i -lt 16; $i++) {
+    Start-Sleep -Milliseconds 500
+    foreach ($hostName in $HostNames) {
+      if (Test-TcpHost $hostName $announcePort 300) {
+        Write-Log ("announce: http://{0}:{1}/ (pid {2})" -f $hostName, $announcePort, $proc.Id)
+        return $true
+      }
+    }
+    if ($proc.HasExited) { break }
+  }
+  Write-Log ("warn: announce did not come up on {0}:{1} (see lan-announce.err.log)" -f ($HostNames -join ','), $announcePort)
+  return $false
+}
+
 function Format-LanUrl([string]$LocalUrl, [string]$HostName) {
   return [regex]::Replace($LocalUrl, '^https?://[^/]+', "http://${HostName}:$Port")
 }
@@ -215,6 +269,7 @@ if ((Get-Process -Id $PID).SessionId -eq 0) {
 }
 
 $lanAddrs = @()
+$tsAddrs = @()
 if (-not $NoLan) {
   if ($LanAddress) {
     $lanAddrs = @($LanAddress.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
@@ -236,6 +291,7 @@ $lanMode = $lanAddrs.Count -gt 0
 # --- optional restart: free both listeners ----------------------------------
 if ($Restart) {
   Stop-Relay
+  Stop-Announce
   $listeners = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
   foreach ($c in $listeners) {
     try {
@@ -256,6 +312,16 @@ if (-not $Restart -and (Test-DshUp $Port)) {
   if ($existing) {
     if ($lanMode) { foreach ($a in $lanAddrs) { Write-Output ("LAN   : {0}" -f (Format-LanUrl $existing $a)) } }
     Write-Output ("LOCAL : {0}" -f $existing)
+  }
+  # The server is up but the address board may be missing (killed, or started
+  # before Tailscale was ready) - bring it up without touching the server.
+  if ($tsAddrs.Count -gt 0) {
+    $boardUp = @($tsAddrs | Where-Object { Test-TcpHost $_ ($Port + 1) 300 })
+    if ($boardUp.Count -eq 0) {
+      $lazyNode = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
+      if (-not $lazyNode) { $lazyNode = 'D:\Program Files\nodejs\node.exe' }
+      [void](Start-Announce $tsAddrs $lazyNode)
+    }
   }
   exit 0
 }
@@ -392,6 +458,8 @@ if ($lanMode) {
     if ($already.Count -gt 0) { Stop-Relay; Start-Sleep -Milliseconds 500 }
     [void](Start-Relay $lanAddrs $node)
   }
+  if ($tsAddrs.Count -gt 0) { [void](Start-Announce $tsAddrs $node) }
+  else { Write-Log 'announce: skipped (no tailnet address)' }
 }
 
 # --- publish the access URLs ------------------------------------------------
