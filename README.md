@@ -190,6 +190,32 @@ Get-Service Tailscale        # Status: Running, StartType: Automatic
 - 只在 tailnet 内可见：没登录你账号的设备连不上；免费版个人使用足够，打洞失败时才走 DERP 中继（端到端仍然加密）。
 - 用 IP 访问最省事。MagicDNS 名字（`host.tailXXXX.ts.net`）需要额外的信任条目，且转发器只监听 IP，默认不处理。
 
+### 控制面连不上（DNS 被拦截的 Wi-Fi）
+
+现象：`tailscale status` 的 Health check 出现 `You are logged out` / `x509: certificate signed by unknown authority`
+或 `Tailscale hasn't received a network map from the coordination server`，手机对端一直 offline。
+常见于校园网 / 访客 Wi-Fi：系统 DNS 把 `controlplane.tailscale.com` 解析到一个内网拦截地址（如 `10.122.x.x`），
+TLS 证书不被信任；直接连真实 IP（`192.200.0.x`）也时好时坏。
+
+排查：
+
+```powershell
+nslookup controlplane.tailscale.com              # 返回内网 IP -> 被劫持
+nslookup -type=A controlplane.tailscale.com 223.5.5.5  # 正常应为 192.200.0.x
+curl.exe -x http://127.0.0.1:10808 -s -o NUL -w "%{http_code}`n" https://controlplane.tailscale.com/   # 302 = 本机代理可用
+```
+
+修法：给 Tailscale 服务单独配代理（只影响这个服务，需要管理员权限）：
+
+```powershell
+reg add "HKLM\SYSTEM\CurrentControlSet\Services\Tailscale" /v Environment /t REG_MULTI_SZ /d "HTTPS_PROXY=http://127.0.0.1:10808\0HTTP_PROXY=http://127.0.0.1:10808\0NO_PROXY=localhost,127.0.0.1,100.64.0.0/10" /f
+Restart-Service Tailscale
+```
+
+为什么必须服务级：`tailscaled` 以 LocalSystem 运行，读不到用户会话里的 IE 代理（`HKCU\...\Internet Settings` → `127.0.0.1:10808`），
+只能直连、直连又被劫持。代价是依赖代理软件（如 v2rayN 的 sing-box）在跑，所以把 `v2rayN.exe` 放进「启动」文件夹。
+撤掉：`reg delete "HKLM\SYSTEM\CurrentControlSet\Services\Tailscale" /v Environment /f` 后重启服务。
+
 ## 地址变了，如何让手机自己找到（地址公告板）
 
 手机给电脑开热点时，Android 每次启动热点都会**重新随机挑一个 `192.168.X.0/24` 网段**
