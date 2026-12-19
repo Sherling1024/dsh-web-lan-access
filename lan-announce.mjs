@@ -4,7 +4,8 @@
 // every time it starts, and campus DHCP hands out a different 10.x.x.x per
 // session. The tailnet address is the only stable one, so we serve this page
 // THERE and have it report the truth: which local addresses exist RIGHT NOW,
-// and whether DSH is actually reachable on each of them.
+// and whether the auto-following relay answers on each of them (it rebinds by
+// itself within seconds, no restart or user action needed).
 //
 // It must never trust lan-url.txt for the address list (that file is a snapshot
 // from the last launcher run); it only borrows the token from it, because the
@@ -108,9 +109,9 @@ async function page() {
     for (const r of ready) body += row(`<a href="${escapeHtml(r.url)}">${escapeHtml(r.url)}</a><div class="dim">${escapeHtml(r.address)}</div>`)
   }
   if (notReady.length > 0) {
-    body += row('<span class="warn">⚠️ 本机刚拿到这些地址，但转发器还没跟上</span>')
-    for (const r of notReady) body += row(`<span class="dim">${escapeHtml(r.address)}（${escapeHtml(dshPort)} 端口没在听）</span>`)
-    body += row('<div class="tip2">换网后需要重启一次才生效：在电脑上双击桌面「局域网访问DSH.cmd」。</div>')
+    body += row('<span class="warn">⚠️ 本机刚拿到这些地址，转发器正在自动跟上（几秒内）</span>')
+    for (const r of notReady) body += row(`<span class="dim">${escapeHtml(r.address)}（${escapeHtml(dshPort)} 端口暂时没在听）</span>`)
+    body += row('<div class="tip2">不用操作电脑，过几秒刷新本页即可。</div>')
   }
   if (lanRows.length === 0) {
     body += row('<span class="dim">没检测到局域网地址（可能只连了 tailnet / 没有网卡）。</span>')

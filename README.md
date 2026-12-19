@@ -44,8 +44,8 @@ DSH 的 web 监听有两道硬约束（`@deepseek-ai/dsh` 内部实现）：
 
 ```
 手机 ──HTTP──▶ 192.168.42.10:3080 ┐
-                                   ├─ lan-forward.mjs ──TCP 原样转发──▶ 127.0.0.1:3080 ──▶ DSH
-本机 ──HTTP──▶ 127.0.0.1:3080  ────┘                                  (Host/Origin 未被改写)
+                                   ├─ lan-forward.mjs ──HTTP 反向代理──▶ 127.0.0.1:3080 ──▶ DSH
+本机 ──HTTP──▶ 127.0.0.1:3080  ────┘   (Host/同源 Origin 改写为 127.0.0.1:3080)
 ```
 
 三件事配合：
@@ -53,8 +53,8 @@ DSH 的 web 监听有两道硬约束（`@deepseek-ai/dsh` 内部实现）：
 | 部件 | 作用 |
 | --- | --- |
 | DSH 照旧绑 `127.0.0.1`（不传 `--host`） | 本机访问行为完全不变 |
-| 启动参数加 `--trusted-host <每个局域网 IPv4>` | 让这些 authority 通过 `/api` 的 Host 栅栏（该参数可变参、可重复） |
-| `lan-forward.mjs` 在每个局域网地址上同端口做**字节级 TCP 转发** | 不改任何 HTTP 头 → Host/Origin 原样到达 → 「Origin 同 authority」自动成立，cookie 也按各自的 Host 正常派生 |
+| 启动参数加 `--trusted-host <每个局域网 IPv4>` | 兼容旧路径；反向代理已把 Host 归一为 loopback |
+| `lan-forward.mjs` 在每个本机地址上同端口做**HTTP 反向代理** | 转发前把 `Host` 与同源 `Origin` 改写为 `127.0.0.1:3080`（跨站 Origin 原样透传仍被 403）；响应透传；`upgrade` 手工建上游 socket 支持 WebSocket。`auto` 模式每 5 秒扫描网卡，地址变化时自动绑定新地址 |
 
 结果：一个 DSH 进程、一个 token、两条访问路径、两套互不干扰的 cookie。
 
@@ -82,9 +82,10 @@ LOCAL : http://127.0.0.1:3080/?token=xxxx
 
 | 文件 | 作用 |
 | --- | --- |
-| `start-dsh-web.ps1` | 主启动器：探测 IP → 启动 DSH（带 `--trusted-host`）→ 等监听 → 起 TCP 转发 → 取带 token 的 URL |
-| `lan-forward.mjs` | TCP 转发器：`node lan-forward.mjs <监听IP逗号分隔> <端口> 127.0.0.1 <端口>` |
-| `lan-restart.cmd` | 双击重启（换 Wi-Fi / 重启电脑 / 升级 DSH 之后用） |
+| `start-dsh-web.ps1` | 主启动器：探测 IP → 启动 DSH（带 `--trusted-host`）→ 等监听 → 起自动反向代理 → 取带 token 的 URL |
+| `lan-forward.mjs` | 自动跟随反向代理：`node lan-forward.mjs auto <端口> 127.0.0.1 <端口>` |
+| `lan-watch.mjs` | 看门狗：仅在 `127.0.0.1:<端口>` 连续 60 秒无应答时触发重启 |
+| `lan-restart.cmd` | 双击重启（重启电脑 / 升级 DSH / 代理进程被误杀时用） |
 | `install-autostart.ps1` | 在「启动」文件夹里放一个隐藏启动项（`-Remove` 撤销） |
 | `allow-dsh-firewall.ps1` | 仅当手机连不上时才需要：提权添加端口的入站放行规则 |
 | `lan-url.txt` | **运行产物**（已 gitignore）：最近一次的访问链接，含 token，等于密码 |
@@ -111,7 +112,7 @@ Get-Content .\lan-url.txt                  # 取当前链接
   那时会自动**去掉 `--trusted-host` 重试一次**，保证本机 GUI 一定能回来。
 - **幂等**：端口已有监听就直接退出并打印现成链接，可被开机项 / 快捷键反复触发，不会起第二个实例。
 - **会话 0 直接退出**：开机但还没登录时触发没有任何意义，跳过以免留下「能动但驱动不了桌面会话」的僵尸进程。
-- **转发器独立存活**：`EADDRINUSE` 视为「已有转发」并退出；`EADDRNOTAVAIL`（IP 还没就绪 / 换网络短暂消失）每 15s 重试，恢复后自动接上。
+- **转发器自动跟随**：`auto` 模式每 5 秒枚举网卡；新地址出现即绑定（`EADDRINUSE` 记一次 note，15s 重试），旧地址消失即关闭监听。换网/换热点不需要重启 DSH。
 - 不自动打开浏览器（`--no-open`）。
 
 ## 已验证（Windows 11 + DSH 0.2.2-rc.5 + Node 22）
@@ -124,7 +125,8 @@ Get-Content .\lan-url.txt                  # 取当前链接
 | 经转发带 cookie 请求 `/api/...` | `404`（不是 `403`，说明通过了栅栏） |
 | 伪造 `Host: evil.example` | **403**（栅栏仍在生效） |
 | WebSocket `/api/remote.mux` | **101 Switching Protocols**（前端功能完整，不只是能看首页） |
-| 转发是否改写头 | 否，纯 TCP；`Host`/`Origin` 原样到达 |
+| 转发是否改写头 | 是（反向代理）：`Host` 与同源 `Origin` → `127.0.0.1:3080`；跨站 Origin 原样透传 → 403 |
+| 换网/新地址自动绑定 | 代理每 5s 扫描 `os.networkInterfaces()`，无需重启 DSH、无需用户操作 |
 
 ## 排障
 
@@ -138,7 +140,7 @@ Get-Content .\lan-url.txt                  # 取当前链接
    ```
    应看到 `127.0.0.1`（DSH）与局域网 IP（转发器）各一条。只有前者 → 转发器没起来，看 `lan-forward.log`。
 3. **防火墙拦了吗** —— 以管理员身份运行 `.\allow-dsh-firewall.ps1`。
-4. **IP 变了** —— 换 Wi-Fi / 路由器重新分配 / VPN 启动后，再跑一次 `lan-restart.cmd`。
+4. **IP 变了** —— `auto` 代理会在几秒内自动跟上，刷新公告板即可；只有代理进程本身挂了才需要 `.\\lan-restart.cmd`。
 5. **token 过期 / 换了进程** —— 每次重启 DSH 进程都会换 token，但已种下的 cookie 在 30 天内仍有效；彻底不行就用 `lan-url.txt` 里的新链接。
 
 `start-dsh-web.log` 是启动器的完整流水，`dsh-web.err.log` 是 DSH 自己的 stderr，两者通常足以定位问题。
@@ -157,7 +159,7 @@ Get-Content .\lan-url.txt                  # 取当前链接
    ```powershell
    & "C:\Program Files\Tailscale\tailscale.exe" ip -4   # 形如 100.101.102.103
    ```
-4. 什么都不用改，直接重启一次：`.\lan-restart.cmd`。
+4. 新版代理已 `auto` 跟随所有网卡（包括 tailnet）；若还在旧版 TCP 转发，需要跑一次 `lan-restart.cmd`。`.\lan-restart.cmd`。
    启动器会自动把 `100.64.0.0/10` 的 Tailscale 地址同时加进 `--trusted-host` 和转发列表，
    `start-dsh-web.log` 里能看到 `tailscale: addresses 100.x.y.z`，`lan-url.txt` 里会多一条
    `http://100.x.y.z:3080/?token=…`。
@@ -186,7 +188,7 @@ Get-Service Tailscale        # Status: Running, StartType: Automatic
 要点：
 
 - DSH 仍然只监听 `127.0.0.1`，Tailscale 地址由同一个转发器负责，本机 `127.0.0.1:3080` 不受影响。
-- 转发只搬字节、不改 `Host` / `Origin`，所以 `/api` 的同 authority 校验对 `100.x` 和对 `192.168.x` 一样成立。
+- 反向代理把 `Host` / 同源 `Origin` 归一为 `127.0.0.1:3080`，所以 `/api` 校验对 `100.x` 和对 `192.168.x` 一样成立。
 - 只在 tailnet 内可见：没登录你账号的设备连不上；免费版个人使用足够，打洞失败时才走 DERP 中继（端到端仍然加密）。
 - 用 IP 访问最省事。MagicDNS 名字（`host.tailXXXX.ts.net`）需要额外的信任条目，且转发器只监听 IP，默认不处理。
 
@@ -234,7 +236,7 @@ tailnet 地址不会变，所以在它上面挂一个只读小页面，实时显
 - 页面**不缓存、不看旧文件**：每次请求都用 `os.networkInterfaces()` 重新枚举当前网卡，再用 TCP 连接实测
   「`3080` 在这个地址上到底通不通」。所以它显示的三态是真的：
   - ✅ **现在就能用**：本机有这个地址，且转发器已在监听 → 链接可直接用；
-  - ⚠️ **本机有新地址，但转发器还没跟上**：说明换过网，需要重启一次；
+  - ⚠️ **本机有新地址，代理正在自动跟上**：几秒后刷新即可，不用操作电脑；
   - 备用区：tailnet 链接，永远可用（代价是保持 Tailscale 开启、可能走 DERP 中继）。
 - token 从 `lan-url.txt` 里取（进程级、重启才变），地址一律**实时探测**，不再照抄文件——
   这正是「换了校园网还显示旧热点地址」那个 bug 的修法。
@@ -247,40 +249,24 @@ tailnet 地址不会变，所以在它上面挂一个只读小页面，实时显
   日志里是 `announce: http://100.x.y.z:3081/ (pid N)`，进程号写在 `lan-announce.pid`。
 - Tailscale 未登录（没有 `100.64/10` 地址）时自动跳过，日志写 `announce: skipped (no tailnet address)`。
 
-### 换了网络，为什么必须重启一次
+### 换了网络：为什么现在不用重启了
 
-`--trusted-host` 是**启动参数**，`/api` 的信任栅栏在进程里是只读的，没有运行时接口能追加。所以换网后：
+新版 `lan-forward.mjs` 改成**反向代理**：转发前把 `Host` 和同源 `Origin` 改写成 `127.0.0.1:3080`，这个 authority 永远可信；跨站 `Origin` 原样透传，仍然 403。cookie 因此统一落在 loopback authority 上，LAN 地址和 tailnet 地址都能用同一个 cookie。旧版是 TCP 透传，新地址的 Host 不在 `--trusted-host` 里 → 首页 200、`/api/*` 403，所以当时只能重启 DSH。
 
-```
-新地址 → 首页 200（token 换 cookie 也正常）
-新地址 → /api/* → 403     ← 页面能开、功能全废
-```
+- `auto` 模式每 5 秒枚举一次网卡，**自动绑定新出现的 IPv4、关闭消失的 IP**，不需要重启 DSH，也不需要用户操作电脑；
+- 实测（临时端口 18080）：经代理伪造 `Host: 192.168.40.197:18080` → token 303、首页 200、`/api/` 同源 404（通过栅栏）、跨源 403；真实 WebSocket `/api/remote.mux` 升级 **101**，跨源升级 403；
+- 启动器不再做漂移检测，桌面 `局域网访问DSH.cmd` 只在代理进程被误杀时兜底；旧日志里的 `DRIFT` 字样可忽略。
 
-实测（校园网 `10.194.114.203`，服务器只信任旧的 `192.168.59.197`）：`?token=` → `303`，带 cookie `GET /` → `200`（44,631 字节），
-带 cookie `GET /api/` → **`403`**。要让它生效只能重启 DSH 一次（重启会改写 token，`lan-url.txt` 与公告板会一起更新）。
+**代价与边界**：多一个常驻 node 进程（约 20 MB 内存）和一条 `TCP 3081` 的白名单入站规则；页面本身**没有鉴权**，但只监听 tailnet —— 能读到它的设备本来就能访问你的 DSH。它把你带 token 的 LAN 链接以明文呈现给 tailnet 成员，和 `lan-url.txt` 是同一种敏感级别，别把 tailnet 分享给别人即可。
 
-所以启动器多了一条**漂移检测**：每次运行都会比较「本机现在的地址」与「上次启动时信任的地址」（存在 `lan-addrs.txt`），
-不一致就打 `DRIFT : server trusts [...], machine now has [...]` 并提示用 `-Restart` 跟随。
-桌面那个 `局域网访问DSH.cmd` 就是干这件事的。
+### 看门狗（`lan-watch.mjs`）
 
-**代价与边界**：多一个常驻 node 进程（约 20 MB 内存）和一条 `TCP 3081` 的白名单入站规则；页面本身**没有鉴权**，
-但只监听 tailnet —— 能读到它的设备本来就能访问你的 DSH。它把你带 token 的 LAN 链接以明文呈现给 tailnet 成员，
-和 `lan-url.txt` 是同一种敏感级别，别把 tailnet 分享给别人即可。
+启动器会顺手拉起一个小守护进程：
 
-### 自动跟随（`lan-watch.mjs`）
-
-不想手动双击也行。启动器会顺手拉起一个小守护进程：
-
-- 每 **10 秒**枚举一次网卡，和「上次启动时信任的地址」（`lan-addrs.txt`）比对；
-- 发现不一致后**先等 25 秒**，确认地址稳定了（避免 DHCP 过程中的抖动）；
-- 稳定后执行一次 `start-dsh-web.ps1 -Restart`，然后 **5 分钟冷却**（`lan-watch.cooldown`），
-  所以它不会变成重启风暴，两个守护也只会有一个（`lan-watch.pid` + 单实例检查）；
-- 顺带兜底：如果 `127.0.0.1:3080` 整整一分钟没人应答，也会拉一次重启；
-- 日志：`lan-watch.log`，看得懂的三行就够：`watch: ... / change: ... / restart: ...`；
-- 不想要它就 `.\start-dsh-web.ps1 -NoWatch`（或直接杀掉 `lan-watch.pid` 里的进程）。
-
-代价说清楚：**它会在你换网时重启 DSH**，正在跑的那一轮对话会被打断（聊天记录还在）。
-如果你经常在网络切换的同时让 agent 跑长任务，就用 `-NoWatch` 关掉它，改成手动双击。
+- 只做一件事：每 10 秒探测 `127.0.0.1:3080`，连续 **60 秒无人应答**才执行一次 `start-dsh-web.ps1 -Restart`，5 分钟冷却防循环；
+- **不再因为换网/新 IP 重启 DSH**（换网由 `auto` 代理自己跟随，旧版的 `change:`/`restart:` 逻辑已删除）；
+- 两个守护只会有一个（`lan-watch.pid` + 单实例检查）；日志：`lan-watch.log`；
+- 不想要它就 `start-dsh-web.ps1 -NoWatch`（或直接杀掉 `lan-watch.pid` 里的进程）。
 
 ## 安全边界
 

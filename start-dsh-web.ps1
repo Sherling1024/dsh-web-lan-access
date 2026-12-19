@@ -4,11 +4,12 @@
 # Two goals at once:
 #   1. http://127.0.0.1:3080 keeps working exactly as before (loopback bind).
 #   2. Phones/tablets on the same network can open http://<LAN-IP>:3080/ too.
-# Reached by NOT moving the bind address: DSH stays on 127.0.0.1, is told that
-# the LAN authorities are trusted (--trusted-host), and lan-forward.mjs relays
-# each LAN port byte-for-byte onto the loopback port. Host/Origin reach DSH
-# untouched, so its same-authority Origin check and per-authority cookie handling
-# stay valid for the local browser and for every LAN address at once.
+# Reached by NOT moving the bind address: DSH stays on 127.0.0.1, lan-forward.mjs
+# reverse-proxies each local address onto the loopback port and rewrites Host /
+# same-origin Origin to the loopback authority DSH always trusts (cross-origin
+# requests pass through unchanged and are still rejected). The relay follows
+# network changes by itself (auto mode) - a new Wi-Fi or hotspot subnet needs no
+# DSH restart and no user action.
 #
 # Manual use:   powershell -NoProfile -ExecutionPolicy Bypass -File start-dsh-web.ps1
 # Dry run:      ... -DryRun                 (print the plan, start nothing)
@@ -188,7 +189,7 @@ function Start-Relay([string[]]$HostNames, [string]$NodeExe) {
     Write-Log 'warn: lan-forward.mjs is missing; LAN access unavailable'
     return $false
   }
-  $argv = @("`"$relayScript`"", ($HostNames -join ','), "$Port", '127.0.0.1', "$Port")
+  $argv = @("`"$relayScript`"", 'auto', "$Port", '127.0.0.1', "$Port")
   try {
     $relay = Start-Process -FilePath $NodeExe -ArgumentList $argv -WorkingDirectory $autostartDir `
       -WindowStyle Hidden -PassThru -RedirectStandardOutput $relayOutLog -RedirectStandardError "$relayOutLog.err"
@@ -268,9 +269,8 @@ function Get-WatchPid {
   try { return [int](Get-Content -LiteralPath $watchPidFile -TotalCount 1) } catch { return 0 }
 }
 
-# Keeps LAN access working across network changes. It cannot widen --trusted-host
-# at runtime, so a settled-but-untrusted address means one restart - with a
-# cooldown and a settle delay, so it never becomes a restart loop.
+# Watchdog for the loopback listener only: network changes are handled by the
+# auto-following relay, so this no longer restarts DSH on a new address.
 function Start-Watch([string]$NodeExe) {
   if ($NoWatch) { Write-Log 'watch: disabled by -NoWatch'; return $false }
   if (-not (Test-Path -LiteralPath $watchScript)) {
@@ -300,7 +300,7 @@ function Start-Watch([string]$NodeExe) {
     Write-Log 'warn: watch exited immediately (see lan-watch.err.log)'
     return $false
   }
-  Write-Log ("watch: watching for network changes (pid {0})" -f $proc.Id)
+  Write-Log ("watch: server watchdog running (pid {0})" -f $proc.Id)
   return $true
 }
 
@@ -363,27 +363,30 @@ if (-not $Restart -and (Test-DshUp $Port)) {
     if ($lanMode) { foreach ($a in $lanAddrs) { Write-Output ("LAN   : {0}" -f (Format-LanUrl $existing $a)) } }
     Write-Output ("LOCAL : {0}" -f $existing)
   }
-  # The server is up but the address board may be missing (killed, or started
-  # before Tailscale was ready) - bring it up without touching the server.
-  if ($tsAddrs.Count -gt 0) {
-    $boardUp = @($tsAddrs | Where-Object { Test-TcpHost $_ ($Port + 1) 300 })
-    if ($boardUp.Count -eq 0) {
-      $lazyNode = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
-      if (-not $lazyNode) { $lazyNode = 'D:\Program Files\nodejs\node.exe' }
-      [void](Start-Announce $tsAddrs $lazyNode)
+  if (-not $DryRun) {
+    # The server is up but the address board may be missing (killed, or started
+    # before Tailscale was ready) - bring it up without touching the server.
+    if ($tsAddrs.Count -gt 0) {
+      $boardUp = @($tsAddrs | Where-Object { Test-TcpHost $_ ($Port + 1) 300 })
+      if ($boardUp.Count -eq 0) {
+        $lazyNode = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
+        if (-not $lazyNode) { $lazyNode = 'D:\Program Files\nodejs\node.exe' }
+        [void](Start-Announce $tsAddrs $lazyNode)
+      }
     }
-  }
-  if ($lanMode) {
-    $anchorNode = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
-    if (-not $anchorNode) { $anchorNode = 'D:\Program Files\nodejs\node.exe' }
-    [void](Start-Watch $anchorNode)
-    $trustedThen = @()
-    if (Test-Path -LiteralPath $addrsFile) { $trustedThen = @(Get-Content -LiteralPath $addrsFile | Where-Object { $_ }) }
-    $drift = @($lanAddrs | Where-Object { $trustedThen -notcontains $_ })
-    if ($drift.Count -gt 0) {
-      Write-Log ("drift: current addresses [{0}] are not trusted by the running server [{1}]" -f ($lanAddrs -join ', '), ($trustedThen -join ', '))
-      Write-Output ("DRIFT : server trusts [{0}], machine now has [{1}]" -f ($trustedThen -join ', '), ($lanAddrs -join ', '))
-      Write-Output '        run this script with -Restart (or double-click 局域网访问DSH.cmd) to follow the change'
+    if ($lanMode) {
+      $anchorNode = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
+      if (-not $anchorNode) { $anchorNode = 'D:\Program Files\nodejs\node.exe' }
+      [void](Start-Watch $anchorNode)
+      $relayPid = Get-RelayPid
+      $relayAlive = $false
+      if ($relayPid -gt 0) {
+        try {
+          $rp = Get-Process -Id $relayPid -ErrorAction Stop
+          if ($rp.ProcessName -like 'node*') { $relayAlive = $true }
+        } catch { }
+      }
+      if (-not $relayAlive) { [void](Start-Relay $lanAddrs $anchorNode) }
     }
   }
   exit 0
@@ -454,6 +457,14 @@ if ($DryRun) {
 
 # --- launch hidden, detached, with output captured -------------------------
 function Start-Server($launchSpec) {
+  # The DSH sandbox grants ACLs on its temp dir. This user's TEMP points at
+  # D:\Temp, where SetNamedSecurityInfoW(GrantWrite) fails with Win32 5, so every
+  # sandboxed shell command fails before it starts. Launch DSH with the temp
+  # dir on C: (verified working); only this process and its children change.
+  $dshTemp = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Temp' } else { Join-Path $env:USERPROFILE 'AppData\Local\Temp' }
+  if (-not (Test-Path -LiteralPath $dshTemp)) { [void](New-Item -ItemType Directory -Force -Path $dshTemp) }
+  $env:TEMP = $dshTemp
+  $env:TMP = $dshTemp
   try {
     return Start-Process -FilePath $launchSpec.Exe -ArgumentList $launchSpec.Args `
       -WorkingDirectory $wd -WindowStyle Hidden -PassThru `

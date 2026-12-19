@@ -1,16 +1,14 @@
-// lan-watch.mjs - follow the network so the LAN link keeps working.
+// lan-watch.mjs - make sure the loopback DSH listener stays alive.
 //
-// The one thing that cannot be changed at runtime is DSH's `--trusted-host`
-// list: it is a startup argument, and `/api` answers 403 to any authority that
-// was not trusted at launch. So when the machine moves to a new network
-// (campus DHCP, a hotspot with a fresh subnet), the only fix is a restart.
-// This watcher notices, waits for the address to settle, and then does that one
-// restart - with a cooldown so it can never turn into a restart loop.
+// Network changes (campus DHCP, a fresh hotspot subnet) no longer need a DSH
+// restart: lan-forward.mjs follows the interface addresses itself and rewrites
+// Host/Origin to the loopback authority the server always trusts. So the only
+// remaining job here is the watchdog: if 127.0.0.1:<port> stops answering for a
+// minute, ask the launcher to restart DSH (cooldown prevents a restart loop).
 //
 // Usage: node lan-watch.mjs <dshPort> <autostartDir> [pollSeconds] [stableSeconds] [cooldownSeconds]
 
 import net from 'node:net'
-import os from 'node:os'
 import fs from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
@@ -24,13 +22,8 @@ const cooldownSeconds = Number(cooldownArg) || 300
 
 const logFile = path.join(dir, 'lan-watch.log')
 const pidFile = path.join(dir, 'lan-watch.pid')
-const trustedFile = path.join(dir, 'lan-addrs.txt')
 const cooldownFile = path.join(dir, 'lan-watch.cooldown')
 const launcher = path.join(dir, 'start-dsh-web.ps1')
-
-const SKIP_IFACE = /vEthernet|WSL|Hyper-V|VMware|VirtualBox|Loopback|Bluetooth|Teredo|isatap|VPN|TAP-/i
-const TAILNET = /^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\./
-const isTailnet = (address) => TAILNET.test(address)
 
 function log(message) {
   const line = `${new Date().toLocaleString('sv-SE')} ${message}`
@@ -39,31 +32,6 @@ function log(message) {
     if (fs.existsSync(logFile) && fs.statSync(logFile).size > 512 * 1024) fs.truncateSync(logFile, 0)
     fs.appendFileSync(logFile, line + '\n')
   } catch { }
-}
-
-function currentLan() {
-  const out = []
-  for (const [name, entries] of Object.entries(os.networkInterfaces())) {
-    if (SKIP_IFACE.test(name)) continue
-    for (const entry of entries ?? []) {
-      if (entry.family !== 'IPv4' || entry.internal) continue
-      if (entry.address.startsWith('169.254.')) continue
-      if (isTailnet(entry.address)) continue
-      out.push(entry.address)
-    }
-  }
-  return out.sort()
-}
-
-function trustedLan() {
-  try {
-    return fs.readFileSync(trustedFile, 'utf8')
-      .split(/\r?\n/).map((s) => s.trim())
-      .filter((s) => s && !isTailnet(s))
-      .sort()
-  } catch {
-    return null // never launched with this version: nothing to compare against
-  }
 }
 
 function serverUp() {
@@ -114,8 +82,6 @@ try { fs.writeFileSync(pidFile, String(process.pid)) } catch { }
 
 log(`watch: port ${dshPort}, poll ${pollSeconds}s, stable ${stableSeconds}s, cooldown ${cooldownSeconds}s`)
 
-let stableKey = ''
-let stableSince = 0
 let downSince = 0
 let lastReported = ''
 
@@ -129,32 +95,11 @@ async function tick() {
       downSince = now
       restart(`server is not answering on 127.0.0.1:${dshPort} for a minute`)
     }
+    if (lastReported !== 'down') { lastReported = 'down'; log(`server down: 127.0.0.1:${dshPort} not answering`) }
     return
   }
   downSince = 0
-
-  const current = currentLan()
-  const trusted = trustedLan()
-  if (trusted === null) return // the launcher has not recorded a trusted set yet
-
-  const key = current.join(',')
-  if (key === trusted.join(',')) {
-    stableKey = ''
-    if (lastReported !== 'in-sync') { lastReported = 'in-sync'; log(`in sync: [${key || 'no lan address'}]`) }
-    return
-  }
-
-  if (key !== stableKey) {
-    stableKey = key
-    stableSince = now
-    log(`change: trusted [${trusted.join(',')}] -> now [${key || 'none'}]; waiting ${stableSeconds}s to settle`)
-    return
-  }
-  if (now - stableSince < stableSeconds * 1000) return
-
-  lastReported = ''
-  stableKey = ''
-  restart(`network settled on [${key || 'no lan address'}], trusted set was [${trusted.join(',')}]`)
+  if (lastReported !== 'up') { lastReported = 'up'; log(`server up: 127.0.0.1:${dshPort}`) }
 }
 
 setInterval(() => { tick().catch((err) => log(`tick error: ${err.message}`)) }, pollSeconds * 1000)
