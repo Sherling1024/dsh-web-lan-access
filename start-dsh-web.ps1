@@ -242,7 +242,8 @@ function Start-Announce([string[]]$HostNames, [string]$NodeExe) {
     return $false
   }
   $announcePort = $Port + 1
-  $argv = @("`"$announceScript`"", ($HostNames -join ','), "$announcePort", "`"$urlFile`"", "`"$announcePidFile`"", "$Port")
+  $hostArg = if ($HostNames -contains 'auto') { 'auto-ts' } else { $HostNames -join ',' }
+  $argv = @("`"$announceScript`"", "`"$hostArg`"", "$announcePort", "`"$urlFile`"", "`"$announcePidFile`"", "$Port")
   try {
     $proc = Start-Process -FilePath $NodeExe -ArgumentList $argv -WorkingDirectory $autostartDir `
       -WindowStyle Hidden -PassThru -RedirectStandardOutput $announceOutLog -RedirectStandardError $announceErrLog
@@ -250,9 +251,10 @@ function Start-Announce([string[]]$HostNames, [string]$NodeExe) {
     Write-Log ("warn: announce launch failed: {0}" -f $_.Exception.Message)
     return $false
   }
+  $probeHosts = if ($hostArg -eq 'auto-ts') { @(Resolve-TailscaleIPv4s) } else { @($HostNames) }
   for ($i = 0; $i -lt 16; $i++) {
     Start-Sleep -Milliseconds 500
-    foreach ($hostName in $HostNames) {
+    foreach ($hostName in $probeHosts) {
       if (Test-TcpHost $hostName $announcePort 300) {
         Write-Log ("announce: http://{0}:{1}/ (pid {2})" -f $hostName, $announcePort, $proc.Id)
         return $true
@@ -260,7 +262,7 @@ function Start-Announce([string[]]$HostNames, [string]$NodeExe) {
     }
     if ($proc.HasExited) { break }
   }
-  Write-Log ("warn: announce did not come up on {0}:{1} (see lan-announce.err.log)" -f ($HostNames -join ','), $announcePort)
+  Write-Log ("warn: announce did not come up on {0}:{1} (see lan-announce.err.log)" -f ($probeHosts -join ','), $announcePort)
   return $false
 }
 
@@ -371,7 +373,7 @@ if (-not $Restart -and (Test-DshUp $Port)) {
       if ($boardUp.Count -eq 0) {
         $lazyNode = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
         if (-not $lazyNode) { $lazyNode = 'D:\Program Files\nodejs\node.exe' }
-        [void](Start-Announce $tsAddrs $lazyNode)
+        [void](Start-Announce @('auto') $lazyNode)
       }
     }
     if ($lanMode) {
@@ -532,7 +534,7 @@ if ($lanMode) {
     if ($already.Count -gt 0) { Stop-Relay; Start-Sleep -Milliseconds 500 }
     [void](Start-Relay $lanAddrs $node)
   }
-  if ($tsAddrs.Count -gt 0) { [void](Start-Announce $tsAddrs $node) }
+  if ($tsAddrs.Count -gt 0) { [void](Start-Announce @('auto') $node) }
   else { Write-Log 'announce: skipped (no tailnet address)' }
 }
 

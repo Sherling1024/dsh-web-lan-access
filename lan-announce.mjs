@@ -11,7 +11,11 @@
 // from the last launcher run); it only borrows the token from it, because the
 // token is process-wide and unchanged until the server restarts.
 //
-// Usage: node lan-announce.mjs <listenHosts(csv)> <port> <urlFile> <pidFile> <dshPort>
+// With `auto-ts` as the first argument it follows the live tailnet address:
+// a new account/address gets a listener within seconds (old ones are closed),
+// so the board stays reachable without restarting DSH or the launcher.
+//
+// Usage: node lan-announce.mjs <listenHosts(csv)|auto-ts> <port> <urlFile> <pidFile> <dshPort>
 
 import http from 'node:http'
 import fs from 'node:fs'
@@ -19,11 +23,13 @@ import net from 'node:net'
 import os from 'node:os'
 
 const [, , hostsArg, portArg, urlFile, pidFile, dshPortArg] = process.argv
-const hosts = (hostsArg ?? '').split(',').map((s) => s.trim()).filter(Boolean)
+const rawHosts = (hostsArg ?? '').trim()
+const autoTailnet = rawHosts === 'auto-ts'
+const hosts = rawHosts.split(',').map((s) => s.trim()).filter(Boolean)
 const port = Number(portArg)
 const dshPort = Number(dshPortArg) || port - 1
-if (hosts.length === 0 || !Number.isInteger(port) || port <= 0 || !urlFile) {
-  console.error('usage: node lan-announce.mjs <listenHosts(csv)> <port> <urlFile> <pidFile> <dshPort>')
+if ((!autoTailnet && hosts.length === 0) || !Number.isInteger(port) || port <= 0 || !urlFile) {
+  console.error('usage: node lan-announce.mjs <listenHosts(csv)|auto-ts> <port> <urlFile> <pidFile> <dshPort>')
   process.exit(2)
 }
 
@@ -177,8 +183,13 @@ async function handler(req, res) {
   res.end(req.method === 'HEAD' ? undefined : html)
 }
 
-const servers = []
-for (const host of hosts) {
+const servers = new Map()
+
+function desiredHosts() {
+  return autoTailnet ? liveAddresses().tailnet : hosts
+}
+
+function makeServer(host) {
   const server = http.createServer((req, res) => {
     handler(req, res).catch((err) => {
       res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' })
@@ -186,17 +197,35 @@ for (const host of hosts) {
     })
   })
   server.on('error', (err) => {
-    if (err.code === 'EADDRINUSE' || err.code === 'EADDRNOTAVAIL') {
+    servers.delete(host)
+    if (err.code === 'EADDRINUSE') {
       console.error(`announce: ${host}:${port} unavailable (${err.code})`)
       process.exit(0)
     }
+    if (err.code === 'EADDRNOTAVAIL') {
+      console.error(`announce: ${host}:${port} unavailable (${err.code}); will retry`)
+      return
+    }
     console.error(`announce: ${host}:${port} failed: ${err.message}`)
-    process.exit(1)
+    if (!autoTailnet) process.exit(1)
   })
+  servers.set(host, server)
   server.listen(port, host, () => {
     console.log(`announce: http://${host}:${port}/ (live scan, dsh port ${dshPort})`)
   })
-  servers.push(server)
+}
+
+function syncServers() {
+  const desired = new Set(desiredHosts())
+  for (const [host, server] of [...servers]) {
+    if (desired.has(host)) continue
+    try { server.close() } catch { }
+    servers.delete(host)
+  }
+  for (const host of desired) {
+    if (servers.has(host)) continue
+    makeServer(host)
+  }
 }
 
 if (pidFile) {
@@ -205,8 +234,12 @@ if (pidFile) {
   } catch { }
 }
 
+syncServers()
+const scanTimer = setInterval(syncServers, 5000)
+
 function shutdown() {
-  for (const server of servers) { try { server.close() } catch { } }
+  clearInterval(scanTimer)
+  for (const server of servers.values()) { try { server.close() } catch { } }
   if (pidFile) { try { fs.unlinkSync(pidFile) } catch { } }
   process.exit(0)
 }

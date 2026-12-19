@@ -88,6 +88,7 @@ LOCAL : http://127.0.0.1:3080/?token=xxxx
 | `lan-restart.cmd` | 双击重启（重启电脑 / 升级 DSH / 代理进程被误杀时用） |
 | `install-autostart.ps1` | 在「启动」文件夹里放一个隐藏启动项（`-Remove` 撤销） |
 | `allow-dsh-firewall.ps1` | 仅当手机连不上时才需要：提权添加端口的入站放行规则 |
+| `block-tailscale-peer.ps1` | 管理员运行：用 Windows 防火墙入站 Block 规则封禁指定 tailnet 对端访问本机任意端口（`-Remove` 解封，`-RestartAnnounce` 停掉公告板待下次启动器重起） |
 | `lan-url.txt` | **运行产物**（已 gitignore）：最近一次的访问链接，含 token，等于密码 |
 | `*.log` | **运行产物**（已 gitignore）：`start-dsh-web.log` / `lan-forward.log` / `dsh-web.out.log` 等 |
 
@@ -191,6 +192,28 @@ Get-Service Tailscale        # Status: Running, StartType: Automatic
 - 反向代理把 `Host` / 同源 `Origin` 归一为 `127.0.0.1:3080`，所以 `/api` 校验对 `100.x` 和对 `192.168.x` 一样成立。
 - 只在 tailnet 内可见：没登录你账号的设备连不上；免费版个人使用足够，打洞失败时才走 DERP 中继（端到端仍然加密）。
 - 用 IP 访问最省事。MagicDNS 名字（`host.tailXXXX.ts.net`）需要额外的信任条目，且转发器只监听 IP，默认不处理。
+
+### 换 Tailscale 账号 / 换 tailnet IP 后
+
+- `lan-announce.mjs` 的 `auto-ts` 模式每次枚举网卡时都会取当前 `100.64/10` 地址：新地址自动绑定，旧地址自动关闭。
+  所以换账号或 tailnet IP 变化后**不用重启 DSH**；若公告板还是旧进程/旧代码，重启启动器即可：
+  ```powershell
+  .\start-dsh-web.ps1 -Restart
+  ```
+- `lan-url.txt` / `lan-addrs.txt` 是启动器启动时写下的快照；换 IP 后跑一次启动器即可同步。公告板页面
+  每次请求都实时探测网卡，显示的 LAN 链接始终是当前地址。
+- 只想阻断某个 tailnet 对端访问本机**所有端口**（Windows 防火墙入站 Block 规则，重启后依然生效）：
+
+  ```powershell
+  # 管理员 PowerShell；地址填该 peer 的 tailnet IPv4 和 IPv6（入站 Block，所有协议/端口/配置文件）
+  .\block-tailscale-peer.ps1 -RuleName "Block desktop-f0kr320" -Addresses 100.119.136.27,fd7a:115c:a1e0::64fd:881c
+  # 解封
+  .\block-tailscale-peer.ps1 -RuleName "Block desktop-f0kr320" -Remove
+  ```
+
+  `-RestartAnnounce` 只额外停掉当前公告板进程（下次启动器启动时拉起新进程），一般不需要。
+  这是主机防火墙层规则，地址是写死的，对端换了 tailnet 地址后要按新地址重设；想在 tailnet 层彻底隔离，
+  可在 Tailscale 管理后台 ACL 中把该设备与自己的设备隔开。
 
 ### 控制面连不上（DNS 被拦截的 Wi-Fi）
 
