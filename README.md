@@ -218,6 +218,23 @@ Restart-Service Tailscale
 只能直连、直连又被劫持。代价是依赖代理软件（如 v2rayN 的 sing-box）在跑，所以把 `v2rayN.exe` 放进「启动」文件夹。
 撤掉：`reg delete "HKLM\SYSTEM\CurrentControlSet\Services\Tailscale" /v Environment /f` 后重启服务。
 
+### 本机浏览器打开 tailnet 地址报 Bad Gateway / 打不开（系统代理绕过）
+
+现象：本机 `curl` 直连 `http://100.x.y.z:3081/health` 返回 `ok`，但浏览器打开 `100.x.y.z:3080/3081`
+报 `Bad Gateway` 或超时，手机也打不开 `3081`（手机 Tailscale 离线时）。
+
+原因：Windows 系统代理（如 v2rayN `127.0.0.1:10808`）已开启，而绕过列表里只有 `localhost;127.*;10.*;192.168.*`，
+没有 Tailscale 的 `100.64.0.0/10`，浏览器于是把 `100.x` 也交给代理，代理访问不到就返回 502。
+另外，公告板页面只在 tailnet 内可见：**打开 3081 时手机 Tailscale 必须在线**；如果后台被 Android 电池优化杀掉，
+先开启 Tailscale（最好设为“不受电池优化限制”）。拿到局域网链接后日常直接用局域网链接即可。
+
+修法：
+
+1. 系统代理绕过加入 `100.*`：v2rayN → 设置 → 系统代理绕过（或注册表
+   `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings\ProxyOverride` 末尾追加 `;100.*`），重启浏览器生效。
+   本次已同时写入 `guiNConfig.json` 的 `SystemProxyExceptions`，v2rayN 重启后也会保留。
+2. 手机打不开 3081 时，先确认手机 Tailscale 是开启、在线状态。
+
 ## 地址变了，如何让手机自己找到（地址公告板）
 
 手机给电脑开热点时，Android 每次启动热点都会**重新随机挑一个 `192.168.X.0/24` 网段**

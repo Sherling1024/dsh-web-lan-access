@@ -117,7 +117,7 @@ async function page() {
     body += row('<span class="dim">没检测到局域网地址（可能只连了 tailnet / 没有网卡）。</span>')
   }
   if (tsRows.length > 0) {
-    body += row('<span class="dim">备用（始终可用，但要保持 Tailscale 开启）：</span>')
+    body += row('<span class="dim">tailnet 备用（打开本页 / 换网后取新链接时，手机 Tailscale 需要在线）：</span>')
     for (const r of tsRows) body += row(`<a class="ts" href="${escapeHtml(r.url)}">${escapeHtml(r.url)}</a>`)
   }
 
@@ -146,7 +146,7 @@ async function page() {
 ${body}
   </ul>
   <div class="tip">
-    这个页面只在 tailnet 内可见。复制可用链接后，可以关掉 Tailscale 再打开它（省流量、没有 VPN 图标）。
+    这个页面只在 tailnet 内可见，打开它需要手机 Tailscale 在线（后台被电池优化杀掉也会打不开，请把 Tailscale 设为不受电池优化限制）。复制上面的局域网链接后，日常直接打开那个链接即可（不耗流量）；手机换网后地址会变，再回来刷新本页取一次新链接。
   </div>
 </body></html>`
 }
